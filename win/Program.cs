@@ -20,9 +20,9 @@ static class Program
 
 static class Theme
 {
-    public static readonly Color Strip = Color.FromArgb(32, 33, 36);
-    public static readonly Color Bar = Color.FromArgb(53, 54, 58);
-    public static readonly Color Field = Color.FromArgb(32, 33, 36);
+    public static readonly Color Strip = Color.Black;
+    public static readonly Color Bar = Color.Black;
+    public static readonly Color Field = Color.Black;
     public static readonly Color Hover = Color.FromArgb(72, 74, 80);
     public static readonly Color Text = Color.FromArgb(232, 234, 237);
     public static readonly Color Muted = Color.FromArgb(154, 160, 166);
@@ -40,6 +40,11 @@ sealed class Store
 {
     public List<Entry> Bookmarks { get; set; } = new();
     public List<Entry> History { get; set; } = new();
+    public bool HttpsOnly { get; set; } = true;
+    public bool BlockTrackers { get; set; } = true;
+    public bool BlockPermissions { get; set; } = true;
+    public bool SendGpc { get; set; } = true;
+    public bool ClearOnExit { get; set; }
 
     public static string Dir => System.IO.Path.Combine(
         Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "HydrogenBrowser");
@@ -184,7 +189,7 @@ sealed class TabStrip : Control
             if (act || i == hoverTab)
             {
                 using var path = TopRound(r, P(10));
-                using var br = new SolidBrush(act ? Theme.Bar : Color.FromArgb(44, 45, 49));
+                using var br = new SolidBrush(act ? Color.FromArgb(34, 34, 34) : Color.FromArgb(18, 18, 18));
                 g.FillPath(br, path);
             }
             var ir = new Rectangle(r.Left + P(10), r.Top + P(9), P(16), P(16));
@@ -226,6 +231,9 @@ sealed class DarkColors : ProfessionalColorTable
 {
     static readonly Color Sel = Color.FromArgb(72, 74, 80);
     public override Color MenuItemSelected => Sel;
+    public override Color CheckBackground => Color.Silver;
+    public override Color CheckSelectedBackground => Color.White;
+    public override Color CheckPressedBackground => Color.White;
     public override Color MenuItemSelectedGradientBegin => Sel;
     public override Color MenuItemSelectedGradientEnd => Sel;
     public override Color MenuItemBorder => Sel;
@@ -242,15 +250,16 @@ static class Pages
 {
     const string Css = """
         *{box-sizing:border-box}
-        body{margin:0;background:#202124;color:#e8eaed;font:16px 'Segoe UI',system-ui,sans-serif}
+        body{margin:0;background:#000;color:#e8eaed;font:16px 'Segoe UI',system-ui,sans-serif}
         a{color:#8ab4f8;text-decoration:none}a:hover{text-decoration:underline}
         .start{max-width:640px;margin:14vh auto 0;padding:0 20px;text-align:center}
+        .logo{width:150px;margin:0 0 24px;mix-blend-mode:screen}
         h1{font-weight:500;font-size:44px;margin:0 0 28px;letter-spacing:.5px}
-        input{width:100%;height:50px;border-radius:25px;border:1px solid #5f6368;background:#303134;color:#e8eaed;padding:0 22px;font-size:17px;outline:none}
+        input{width:100%;height:50px;border-radius:25px;border:1px solid #5f6368;background:#000;color:#e8eaed;padding:0 22px;font-size:17px;outline:none}
         input:focus{border-color:#8ab4f8}
         .tiles{display:grid;grid-template-columns:repeat(4,1fr);gap:14px;margin-top:38px}
         .tile{display:flex;flex-direction:column;align-items:center;gap:8px;padding:14px 6px;border-radius:12px;color:#e8eaed;font-size:13px}
-        .tile:hover{background:#303134;text-decoration:none}
+        .tile:hover{background:#161616;text-decoration:none}
         .dot{width:46px;height:46px;border-radius:50%;background:#3c4043;display:flex;align-items:center;justify-content:center;font-size:20px;font-weight:600}
         .list{max-width:900px;margin:0 auto;padding:30px 20px}
         .list h1{font-size:28px;text-align:left;margin-bottom:18px}
@@ -267,6 +276,15 @@ static class Pages
         </script>
         """;
 
+    public static Stream Res(string name) => typeof(Pages).Assembly.GetManifestResourceStream(name)!;
+
+    static string Asset(string name)
+    {
+        using var m = new MemoryStream();
+        using (var s = Res(name)) s.CopyTo(m);
+        return "data:image/jpeg;base64," + Convert.ToBase64String(m.ToArray());
+    }
+
     static string E(string s) => WebUtility.HtmlEncode(s);
 
     static string Doc(string title, string body) =>
@@ -282,22 +300,14 @@ static class Pages
     public static string Start(Store store)
     {
         var tiles = new StringBuilder();
-        IEnumerable<(string, string)> items = store.Bookmarks.Count > 0
-            ? store.Bookmarks.Take(8).Select(b => (b.Title, b.Url))
-            : new[]
-            {
-                ("Google", "https://www.google.com"), ("YouTube", "https://www.youtube.com"),
-                ("Wikipedia", "https://en.wikipedia.org"), ("GitHub", "https://github.com"),
-                ("Reddit", "https://www.reddit.com"), ("Hacker News", "https://news.ycombinator.com"),
-                ("Maps", "https://maps.google.com"), ("Gmail", "https://mail.google.com"),
-            };
+        var items = store.Bookmarks.Take(8).Select(b => (b.Title, b.Url));
         foreach (var (name, url) in items)
         {
             var label = name.Length > 16 ? name.Substring(0, 15) + "..." : name;
             tiles.Append("<a class=\"tile\" href=\"" + E(url) + "\"><span class=\"dot\">" + E(Letter(name, url)) +
                          "</span><span>" + E(label) + "</span></a>");
         }
-        var body = "<main class=\"start\"><h1>Hydrogen</h1><form action=\"https://www.google.com/search\" method=\"get\">" +
+        var body = "<style>body{background:#000 url(" + Asset("background.jpg") + ") left top/cover fixed}</style><main class=\"start\"><img class=\"logo\" alt=\"Hydrogen\" src=\"" + Asset("logo.jpg") + "\"><form action=\"https://www.google.com/search\" method=\"get\">" +
                    "<input name=\"q\" autofocus autocomplete=\"off\" placeholder=\"Search Google or type a URL\"></form>" +
                    "<div class=\"tiles\">" + tiles + "</div></main>" + Js;
         return Doc("New Tab", body);
@@ -353,6 +363,11 @@ sealed class MainForm : Form
     {
         startArg = arg;
         Text = "Hydrogen";
+        using (var s = Pages.Res("logo.jpg"))
+        using (var img = Image.FromStream(s))
+        using (var bmp = new Bitmap(img, 64, 64))
+            Icon = System.Drawing.Icon.FromHandle(bmp.GetHicon());
+        if (store.ClearOnExit) store.History.Clear();
         BackColor = Theme.Strip;
         Size = new Size(1360, 860);
         MinimumSize = new Size(640, 420);
@@ -397,7 +412,14 @@ sealed class MainForm : Form
 
         bar.Resize += (_, _) => LayoutBar();
         Shown += async (_, _) => { ApplyDpi(); await StartAsync(); };
-        FormClosing += (_, _) => store.Save();
+        FormClosing += (_, _) => { if (store.ClearOnExit) store.History.Clear(); store.Save(); };
+        omni.Paint += (_, e) =>
+        {
+            e.Graphics.SmoothingMode = SmoothingMode.AntiAlias;
+            using var path = Round(new Rectangle(0, 0, omni.Width - 1, omni.Height - 1), omni.Height - 1);
+            using var pen = new Pen(Color.FromArgb(70, 70, 70));
+            e.Graphics.DrawPath(pen, path);
+        };
     }
 
     int Dpi(int v) => (int)Math.Round(v * DeviceDpi / 96.0);
@@ -491,6 +513,28 @@ sealed class MainForm : Form
         Item("Developer tools", "F12", () => Active?.View.CoreWebView2?.OpenDevToolsWindow());
         Item("Full screen", "F11", () => SetFullscreen(!full));
         m.Items.Add(new ToolStripSeparator());
+        var priv = new ToolStripMenuItem("Privacy and security") { ForeColor = Theme.Text };
+        var drop = (ToolStripDropDownMenu)priv.DropDown;
+        drop.ShowImageMargin = false;
+        drop.ShowCheckMargin = true;
+        drop.BackColor = Theme.Bar;
+        void Toggle(string text, bool on, Action<bool> set)
+        {
+            var it = new ToolStripMenuItem(text) { ForeColor = Theme.Text, CheckOnClick = true, Checked = on };
+            it.CheckedChanged += (_, _) =>
+            {
+                set(it.Checked);
+                store.Save();
+                foreach (var t in strip.Tabs) if (t.View.CoreWebView2 is { } c) ApplyPrivacy(c);
+            };
+            priv.DropDownItems.Add(it);
+        }
+        Toggle("HTTPS-only mode", store.HttpsOnly, v => store.HttpsOnly = v);
+        Toggle("Strict tracker blocking", store.BlockTrackers, v => store.BlockTrackers = v);
+        Toggle("Block camera, mic, location, notifications", store.BlockPermissions, v => store.BlockPermissions = v);
+        Toggle("Send Global Privacy Control", store.SendGpc, v => store.SendGpc = v);
+        Toggle("Clear history and site data between sessions", store.ClearOnExit, v => store.ClearOnExit = v);
+        m.Items.Add(priv);
         Item("Clear browsing data...", "", async () =>
         {
             if (MessageBox.Show("Delete history, cookies, cache and site data?", "Hydrogen",
@@ -504,6 +548,15 @@ sealed class MainForm : Form
         Item("Exit", "", Close);
         return m;
     }
+
+    void ApplyPrivacy(CoreWebView2 c)
+    {
+        c.Profile.PreferredTrackingPreventionLevel = store.BlockTrackers
+            ? CoreWebView2TrackingPreventionLevel.Strict : CoreWebView2TrackingPreventionLevel.Balanced;
+        c.Settings.IsReputationCheckingRequired = true;
+    }
+
+    bool cleared;
 
     async Task StartAsync()
     {
@@ -561,7 +614,7 @@ sealed class MainForm : Form
         var t = new BrowserTab();
         t.View.Dock = DockStyle.Fill;
         t.View.Visible = false;
-        t.View.DefaultBackgroundColor = Theme.Strip;
+        t.View.DefaultBackgroundColor = Color.Black;
         strip.Tabs.Add(t);
         content.Controls.Add(t.View);
         Activate(t);
@@ -640,7 +693,49 @@ sealed class MainForm : Form
             if (t == Active && !addr.Focused) addr.Text = t.Url;
             UpdateNav();
         };
-        core.NavigationStarting += (_, _) => { t.Loading = true; if (t == Active) UpdateNav(); };
+        ApplyPrivacy(core);
+        string upgraded = "";
+        var upgradedAt = DateTime.MinValue;
+        core.NavigationStarting += (_, e) =>
+        {
+            if (store.HttpsOnly && Uri.TryCreate(e.Uri, UriKind.Absolute, out var u) && u.Scheme == "http" &&
+                !u.IsLoopback && u.HostNameType == UriHostNameType.Dns && u.Host.Contains('.'))
+            {
+                e.Cancel = true;
+                // A site that bounces https back to http would loop forever, so stop on a repeat.
+                bool loop = upgraded == e.Uri && DateTime.UtcNow - upgradedAt < TimeSpan.FromSeconds(10);
+                upgraded = e.Uri;
+                upgradedAt = DateTime.UtcNow;
+                var secure = new UriBuilder(u) { Scheme = "https", Port = u.IsDefaultPort ? -1 : u.Port }.Uri.AbsoluteUri;
+                BeginInvoke(new Action(() =>
+                {
+                    if (loop) core.NavigateToString("<body style='background:#000;color:#eee;font:16px Segoe UI;padding:40px'>This site only offers an insecure connection. Turn off HTTPS-only mode to visit it.");
+                    else core.Navigate(secure);
+                }));
+                return;
+            }
+            t.Loading = true;
+            if (t == Active) UpdateNav();
+        };
+        core.PermissionRequested += (_, e) =>
+        {
+            if (store.BlockPermissions && e.PermissionKind is CoreWebView2PermissionKind.Camera
+                or CoreWebView2PermissionKind.Microphone or CoreWebView2PermissionKind.Geolocation
+                or CoreWebView2PermissionKind.Notifications)
+            {
+                e.State = CoreWebView2PermissionState.Deny;
+                e.SavesInProfile = false;
+            }
+        };
+        core.AddWebResourceRequestedFilter("*", CoreWebView2WebResourceContext.Document);
+        core.WebResourceRequested += (_, e) => { if (store.SendGpc) e.Request.Headers.SetHeader("Sec-GPC", "1"); };
+        if (store.ClearOnExit && !cleared)
+        {
+            cleared = true;
+            await core.Profile.ClearBrowsingDataAsync(CoreWebView2BrowsingDataKinds.AllSite |
+                CoreWebView2BrowsingDataKinds.DiskCache | CoreWebView2BrowsingDataKinds.BrowsingHistory |
+                CoreWebView2BrowsingDataKinds.DownloadHistory);
+        }
         core.NavigationCompleted += (_, e) =>
         {
             t.Loading = false;
