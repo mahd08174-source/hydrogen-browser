@@ -20,6 +20,8 @@ static class Program
 
 static class Theme
 {
+    public const string Search = "https://search.brave.com/search";
+
     public static readonly Color Strip = Color.FromArgb(32, 33, 36);
     public static readonly Color Bar = Color.FromArgb(53, 54, 58);
     public static readonly Color Field = Color.FromArgb(32, 33, 36);
@@ -108,6 +110,7 @@ sealed class TabStrip : Control
         SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer |
                  ControlStyles.UserPaint | ControlStyles.ResizeRedraw, true);
         BackColor = Theme.Strip;
+        Dock = DockStyle.Top;
         Font = new Font("Segoe UI", 10f);
     }
 
@@ -286,10 +289,10 @@ static class Pages
             ? store.Bookmarks.Take(8).Select(b => (b.Title, b.Url))
             : new[]
             {
-                ("Google", "https://www.google.com"), ("YouTube", "https://www.youtube.com"),
+                ("Brave Search", "https://search.brave.com"), ("YouTube", "https://www.youtube.com"),
                 ("Wikipedia", "https://en.wikipedia.org"), ("GitHub", "https://github.com"),
                 ("Reddit", "https://www.reddit.com"), ("Hacker News", "https://news.ycombinator.com"),
-                ("Maps", "https://maps.google.com"), ("Gmail", "https://mail.google.com"),
+                ("Maps", "https://www.openstreetmap.org"), ("Lobsters", "https://lobste.rs"),
             };
         foreach (var (name, url) in items)
         {
@@ -297,8 +300,8 @@ static class Pages
             tiles.Append("<a class=\"tile\" href=\"" + E(url) + "\"><span class=\"dot\">" + E(Letter(name, url)) +
                          "</span><span>" + E(label) + "</span></a>");
         }
-        var body = "<main class=\"start\"><h1>Hydrogen</h1><form action=\"https://www.google.com/search\" method=\"get\">" +
-                   "<input name=\"q\" autofocus autocomplete=\"off\" placeholder=\"Search Google or type a URL\"></form>" +
+        var body = "<main class=\"start\"><h1>Hydrogen</h1><form action=\"" + Theme.Search + "\" method=\"get\">" +
+                   "<input name=\"q\" autofocus autocomplete=\"off\" placeholder=\"Search or type a URL\"></form>" +
                    "<div class=\"tiles\">" + tiles + "</div></main>" + Js;
         return Doc("New Tab", body);
     }
@@ -367,7 +370,7 @@ sealed class MainForm : Form
             if (c == null) return;
             if (Active!.Loading) c.Stop(); else c.Reload();
         });
-        home = Glyph("", "Home", (_, _) => Navigate("https://www.google.com"));
+        home = Glyph("", "Home", (_, _) => Active?.View.CoreWebView2?.NavigateToString(Pages.Start(store)));
         star = Glyph("", "Bookmark this tab (Ctrl+D)", (_, _) => ToggleBookmark());
         star.BackColor = Theme.Field;
         star.FlatAppearance.MouseOverBackColor = Theme.Hover;
@@ -540,7 +543,7 @@ sealed class MainForm : Form
         bool ip = System.Text.RegularExpressions.Regex.IsMatch(s, @"^\d{1,3}(\.\d{1,3}){3}(:\d+)?(/.*)?$");
         if (!s.Contains(' ') && (local || ip)) return "http://" + s;
         if (!s.Contains(' ') && s.Contains('.')) return "https://" + s;
-        return "https://www.google.com/search?q=" + Uri.EscapeDataString(s);
+        return Theme.Search + "?q=" + Uri.EscapeDataString(s);
     }
 
     void Navigate(string input)
@@ -548,7 +551,7 @@ sealed class MainForm : Form
         var c = Active?.View.CoreWebView2;
         if (c == null) return;
         try { c.Navigate(ToUrl(input)); }
-        catch { c.Navigate("https://www.google.com/search?q=" + Uri.EscapeDataString(input)); }
+        catch { c.Navigate(Theme.Search + "?q=" + Uri.EscapeDataString(input)); }
         c.GetType();
         Active!.View.Focus();
     }

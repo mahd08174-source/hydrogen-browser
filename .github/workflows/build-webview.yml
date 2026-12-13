@@ -5,6 +5,8 @@ on:
     paths:
       - 'win/**'
       - '.github/workflows/build-webview.yml'
+  pull_request:
+    branches: [main]
   workflow_dispatch:
 jobs:
   build:
