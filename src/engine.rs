@@ -92,7 +92,13 @@ fn walk_block(el: ElementRef<'_>, base: &Url, out: &mut Vec<RenderNode>) {
             "h1" | "h2" | "h3" | "h4" | "h5" | "h6" => {
                 let level = tag.as_bytes()[1] - b'0';
                 let text = normalize_ws(&child_el.text().collect::<String>());
-                if !text.is_empty() {
+                if has_link(child_el) {
+                    // Keep headline links clickable.
+                    let spans = collect_spans(child_el, base, true, false, false, None);
+                    if !spans.is_empty() {
+                        out.push(RenderNode::Paragraph { spans });
+                    }
+                } else if !text.is_empty() {
                     out.push(RenderNode::Heading { level, text });
                 }
             }
@@ -135,6 +141,7 @@ fn walk_block(el: ElementRef<'_>, base: &Url, out: &mut Vec<RenderNode>) {
                     }
                 }
             }
+            "table" if has_link(child_el) => push_link_rows(child_el, base, out),
             "table" => {
                 let rows = extract_table(child_el);
                 if !rows.is_empty() {
@@ -160,7 +167,8 @@ fn walk_block(el: ElementRef<'_>, base: &Url, out: &mut Vec<RenderNode>) {
                 }
             }
             "a" => {
-                let spans = collect_spans(child_el, base, false, false, false, None);
+                let href = child_el.value().attr("href").and_then(|h| resolve_link(base, h));
+                let spans = collect_spans(child_el, base, false, false, false, href);
                 if !spans.is_empty() {
                     out.push(RenderNode::Paragraph { spans });
                 }
@@ -175,6 +183,58 @@ fn walk_block(el: ElementRef<'_>, base: &Url, out: &mut Vec<RenderNode>) {
                     }
                 }
             }
+        }
+    }
+}
+
+fn has_link(el: ElementRef<'_>) -> bool {
+    el.select(&scraper::Selector::parse("a[href]").unwrap())
+        .next()
+        .is_some()
+}
+
+/// Resolve a link against the page URL, skipping DuckDuckGo's redirect wrapper.
+fn resolve_link(base: &Url, href: &str) -> Option<String> {
+    let url = base.join(href).ok()?;
+    let is_ddg = url.host_str().is_some_and(|h| h.ends_with("duckduckgo.com"));
+    if is_ddg && url.path() == "/l/" {
+        if let Some((_, target)) = url.query_pairs().find(|(k, _)| k == "uddg") {
+            return Some(target.into_owned());
+        }
+    }
+    Some(url.to_string())
+}
+
+/// Tables that contain links (search results, link lists) become one line per
+/// row so the links stay clickable.
+fn push_link_rows(table: ElementRef<'_>, base: &Url, out: &mut Vec<RenderNode>) {
+    let tr_sel = scraper::Selector::parse("tr").unwrap();
+    let cell_sel = scraper::Selector::parse("th, td").unwrap();
+    let nested_sel = scraper::Selector::parse("table").unwrap();
+    for tr in table.select(&tr_sel).take(500) {
+        // Rows that only wrap another table are covered by the inner rows.
+        if tr.select(&nested_sel).next().is_some() {
+            continue;
+        }
+        let mut spans: Vec<TextSpan> = Vec::new();
+        for cell in tr.select(&cell_sel) {
+            let part = collect_spans(cell, base, false, false, false, None);
+            if part.is_empty() {
+                continue;
+            }
+            if !spans.is_empty() {
+                spans.push(TextSpan {
+                    text: " ".to_string(),
+                    href: None,
+                    bold: false,
+                    italic: false,
+                    code: false,
+                });
+            }
+            spans.extend(part);
+        }
+        if !spans.is_empty() {
+            out.push(RenderNode::Paragraph { spans });
         }
     }
 }
@@ -246,10 +306,7 @@ fn collect_spans(
                         code: false,
                     }),
                     "a" => {
-                        let resolved = elem
-                            .attr("href")
-                            .and_then(|h| base.join(h).ok())
-                            .map(|u| u.to_string());
+                        let resolved = elem.attr("href").and_then(|h| resolve_link(base, h));
                         spans.extend(collect_spans(
                             child_el,
                             base,
