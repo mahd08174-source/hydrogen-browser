@@ -113,6 +113,7 @@ sealed class TabStrip : Control
         SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer |
                  ControlStyles.UserPaint | ControlStyles.ResizeRedraw, true);
         BackColor = Theme.Strip;
+        Dock = DockStyle.Top;
         Font = new Font("Segoe UI", 10f);
     }
 
@@ -244,6 +245,53 @@ sealed class DarkColors : ProfessionalColorTable
     public override Color ImageMarginGradientEnd => Theme.Bar;
     public override Color SeparatorDark => Color.FromArgb(80, 82, 88);
     public override Color SeparatorLight => Color.FromArgb(80, 82, 88);
+}
+
+sealed class RoundButton : Button
+{
+    bool hover;
+    protected override void OnMouseEnter(EventArgs e) { hover = true; base.OnMouseEnter(e); Invalidate(); }
+    protected override void OnMouseLeave(EventArgs e) { hover = false; base.OnMouseLeave(e); Invalidate(); }
+
+    protected override void OnPaint(PaintEventArgs e)
+    {
+        var g = e.Graphics;
+        g.Clear(BackColor);
+        g.SmoothingMode = SmoothingMode.AntiAlias;
+        if (hover && Enabled)
+        {
+            using var br = new SolidBrush(Theme.Hover);
+            g.FillEllipse(br, 0, 0, Width - 1, Height - 1);
+        }
+        TextRenderer.DrawText(g, Text, Font, ClientRectangle, Enabled ? ForeColor : Color.FromArgb(115, 115, 115),
+            TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter);
+    }
+}
+
+sealed class DarkRenderer : ToolStripProfessionalRenderer
+{
+    public DarkRenderer() : base(new DarkColors()) { RoundedEdges = true; }
+
+    // The default draws disabled items (such as Undo and Redo) almost black.
+    protected override void OnRenderItemText(ToolStripItemTextRenderEventArgs e)
+    {
+        var color = e.Item.Enabled ? Theme.Text : Color.FromArgb(140, 140, 140);
+        TextRenderer.DrawText(e.Graphics, e.Text, e.TextFont, e.TextRectangle, color, e.TextFormat);
+    }
+
+    protected override void OnRenderToolStripBorder(ToolStripRenderEventArgs e)
+    {
+        e.Graphics.SmoothingMode = SmoothingMode.AntiAlias;
+        using var path = MainForm.Round(new Rectangle(0, 0, e.ToolStrip.Width - 1, e.ToolStrip.Height - 1), 16);
+        using var pen = new Pen(Color.FromArgb(80, 80, 80));
+        e.Graphics.DrawPath(pen, path);
+    }
+
+    public static void RoundCorners(ToolStripDropDown m) => m.Opened += (_, _) =>
+    {
+        using var path = MainForm.Round(new Rectangle(0, 0, m.Width, m.Height), 16);
+        m.Region = new Region(path);
+    };
 }
 
 static class Pages
@@ -430,7 +478,11 @@ sealed class Inspector : Form
         };
         Shown += async (_, _) =>
         {
-            try { await core.CallDevToolsProtocolMethodAsync("Runtime.enable", "{}"); } catch { }
+            Log(console, "Connected to " + core.DocumentTitle);
+            Log(network, "Reload the page to record its requests.");
+            input.Focus();
+            try { await core.CallDevToolsProtocolMethodAsync("Runtime.enable", "{}"); }
+            catch (Exception ex) { Log(console, ex.Message); }
         };
         tabs.SelectedIndexChanged += async (_, _) =>
         {
@@ -552,11 +604,11 @@ sealed class MainForm : Form
         strip.Height = Dpi(44);
         bar.Height = Dpi(46);
         foreach (var b in new[] { back, fwd, reload, home, menuBtn }) b.Size = new Size(Dpi(36), Dpi(36));
-        star.Size = new Size(Dpi(32), Dpi(32));
+        star.Size = new Size(Dpi(28), Dpi(28));
         LayoutBar();
     }
 
-    static GraphicsPath Round(Rectangle r, int d)
+    internal static GraphicsPath Round(Rectangle r, int d)
     {
         var p = new GraphicsPath();
         p.AddArc(r.Left, r.Top, d, d, 180, 90);
@@ -575,7 +627,7 @@ sealed class MainForm : Form
         int right = bar.ClientSize.Width - Dpi(52);
         int h = Dpi(34);
         omni.SetBounds(x + Dpi(6), Dpi(6), Math.Max(Dpi(120), right - x - Dpi(6)), h);
-        star.Location = new Point(omni.Width - star.Width - Dpi(2), (omni.Height - star.Height) / 2);
+        star.Location = new Point(omni.Width - star.Width - Dpi(8), (omni.Height - star.Height) / 2);
         addr.Width = Math.Max(40, omni.Width - star.Width - Dpi(30));
         addr.Location = new Point(Dpi(16), (omni.Height - addr.Height) / 2);
         using var path = Round(new Rectangle(0, 0, omni.Width, omni.Height), omni.Height);
@@ -584,7 +636,7 @@ sealed class MainForm : Form
 
     Button Glyph(string glyph, string tip, EventHandler click)
     {
-        var b = new Button
+        var b = new RoundButton
         {
             Text = glyph,
             Font = new Font("Segoe MDL2 Assets", 12f),
@@ -608,7 +660,7 @@ sealed class MainForm : Form
     {
         var m = new ContextMenuStrip
         {
-            Renderer = new ToolStripProfessionalRenderer(new DarkColors()),
+            Renderer = new DarkRenderer(),
             BackColor = Theme.Bar,
             ForeColor = Theme.Text,
             Font = new Font("Segoe UI", 10.5f),
@@ -635,6 +687,8 @@ sealed class MainForm : Form
         drop.ShowImageMargin = false;
         drop.ShowCheckMargin = true;
         drop.BackColor = Theme.Bar;
+        drop.Renderer = new DarkRenderer();
+        DarkRenderer.RoundCorners(drop);
         void Toggle(string text, bool on, Action<bool> set)
         {
             var it = new ToolStripMenuItem(text) { ForeColor = Theme.Text, CheckOnClick = true, Checked = on };
@@ -663,6 +717,7 @@ sealed class MainForm : Form
         });
         m.Items.Add(new ToolStripSeparator());
         Item("Exit", "", Close);
+        DarkRenderer.RoundCorners(m);
         return m;
     }
 
@@ -921,14 +976,16 @@ sealed class MainForm : Form
 
     void HookKeys(WebView2 wv)
     {
-        var ctl = typeof(WebView2).GetProperty("CoreWebView2Controller")?.GetValue(wv) as CoreWebView2Controller;
-        if (ctl == null) return;
-        ctl.AcceleratorKeyPressed += (_, e) =>
+        wv.KeyDown += (_, e) =>
         {
-            if (e.KeyEventKind != CoreWebView2KeyEventKind.KeyDown && e.KeyEventKind != CoreWebView2KeyEventKind.SystemKeyDown) return;
-            bool ctrl = (Control.ModifierKeys & Keys.Control) != 0;
-            bool shift = (Control.ModifierKeys & Keys.Shift) != 0;
-            if (HandleHotkey((Keys)e.VirtualKey, ctrl, shift)) e.Handled = true;
+            var key = e.KeyCode;
+            bool ctrl = e.Control, shift = e.Shift;
+            bool ours = key is Keys.F6 or Keys.F11 or Keys.F12 ||
+                (ctrl && key is Keys.T or Keys.W or Keys.L or Keys.D or Keys.H or Keys.J or Keys.P or Keys.Tab) ||
+                (ctrl && shift && key == Keys.I);
+            if (!ours) return;
+            e.Handled = true;
+            BeginInvoke(new Action(() => HandleHotkey(key, ctrl, shift)));
         };
     }
 
@@ -961,7 +1018,9 @@ sealed class MainForm : Form
 
     void OpenInspector()
     {
-        if (Active?.View.CoreWebView2 is { } c) new Inspector(c).Show(this);
+        if (Active?.View.CoreWebView2 is not { } c) return;
+        try { new Inspector(c).Show(this); }
+        catch (Exception ex) { MessageBox.Show("Developer tools failed to open:\n" + ex.Message, "Hydrogen"); }
     }
 
     void ShowDownloads()
@@ -995,7 +1054,7 @@ sealed class MainForm : Form
         e.Handled = true;
         var m = new ContextMenuStrip
         {
-            Renderer = new ToolStripProfessionalRenderer(new DarkColors()), BackColor = Color.Black, ShowImageMargin = false,
+            Renderer = new DarkRenderer(), BackColor = Color.Black, ShowImageMargin = false,
         };
         foreach (var item in e.MenuItems.Where(i => keep.Contains(i.Name)))
         {
@@ -1006,6 +1065,7 @@ sealed class MainForm : Form
         }
         m.Items.Add(new ToolStripSeparator());
         m.Items.Add(new ToolStripMenuItem("Developer tools", null, (_, _) => OpenInspector()) { ForeColor = Theme.Text });
+        DarkRenderer.RoundCorners(m);
         m.Closed += (_, _) => BeginInvoke(new Action(deferral.Complete));
         m.Show(t.View, e.Location);
     }
