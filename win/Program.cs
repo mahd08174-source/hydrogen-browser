@@ -20,9 +20,9 @@ static class Program
 
 static class Theme
 {
-    public static readonly Color Strip = Color.FromArgb(32, 33, 36);
-    public static readonly Color Bar = Color.FromArgb(53, 54, 58);
-    public static readonly Color Field = Color.FromArgb(32, 33, 36);
+    public static readonly Color Strip = Color.Black;
+    public static readonly Color Bar = Color.Black;
+    public static readonly Color Field = Color.Black;
     public static readonly Color Hover = Color.FromArgb(72, 74, 80);
     public static readonly Color Text = Color.FromArgb(232, 234, 237);
     public static readonly Color Muted = Color.FromArgb(154, 160, 166);
@@ -40,6 +40,11 @@ sealed class Store
 {
     public List<Entry> Bookmarks { get; set; } = new();
     public List<Entry> History { get; set; } = new();
+    public bool HttpsOnly { get; set; } = true;
+    public bool BlockTrackers { get; set; } = true;
+    public bool BlockPermissions { get; set; } = true;
+    public bool SendGpc { get; set; } = true;
+    public bool ClearOnExit { get; set; }
 
     public static string Dir => System.IO.Path.Combine(
         Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "HydrogenBrowser");
@@ -89,7 +94,65 @@ sealed class BrowserTab
     public string Url = "";
     public Image? Icon;
     public bool Loading;
+    public float Grow, Glow;
     public Task Ready = Task.CompletedTask;
+}
+
+static class Ui
+{
+    static readonly FontFamily Icons = new("Segoe MDL2 Assets");
+    public static bool Animate => SystemInformation.UIEffectsEnabled;
+
+    public static bool Step(ref float v, float target)
+    {
+        if (v == target) return false;
+        v = Animate && Math.Abs(target - v) > 0.02f ? v + (target - v) * 0.24f : target;
+        return true;
+    }
+
+    public static Color Mix(Color a, Color b, float t) => Color.FromArgb(
+        (int)(a.R + (b.R - a.R) * t), (int)(a.G + (b.G - a.G) * t), (int)(a.B + (b.B - a.B) * t));
+
+    // Centers the drawn shape itself, not the font's line box.
+    public static void Glyph(Graphics g, string glyph, RectangleF r, Color color, float em)
+    {
+        using var path = new GraphicsPath();
+        path.AddString(glyph, Icons, 0, em, PointF.Empty, StringFormat.GenericTypographic);
+        var b = path.GetBounds();
+        using var m = new Matrix();
+        m.Translate(r.X + (r.Width - b.Width) / 2 - b.X, r.Y + (r.Height - b.Height) / 2 - b.Y);
+        path.Transform(m);
+        g.SmoothingMode = SmoothingMode.AntiAlias;
+        g.PixelOffsetMode = PixelOffsetMode.HighQuality;
+        using var br = new SolidBrush(color);
+        g.FillPath(br, path);
+    }
+}
+
+sealed class Pill : Panel
+{
+    float focus, target;
+    readonly System.Windows.Forms.Timer timer = new() { Interval = 15 };
+
+    public Pill()
+    {
+        DoubleBuffered = true;
+        ResizeRedraw = true;
+        timer.Tick += (_, _) => { if (Ui.Step(ref focus, target)) Invalidate(); else timer.Stop(); };
+    }
+
+    public void SetFocus(bool on) { target = on ? 1 : 0; timer.Start(); }
+
+    protected override void OnPaint(PaintEventArgs e)
+    {
+        var g = e.Graphics;
+        g.Clear(Color.Black);
+        g.SmoothingMode = SmoothingMode.AntiAlias;
+        g.PixelOffsetMode = PixelOffsetMode.HighQuality;
+        using var path = MainForm.Round(new Rectangle(1, 1, Width - 3, Height - 3), Height - 3);
+        using var pen = new Pen(Ui.Mix(Color.FromArgb(52, 52, 52), Color.FromArgb(170, 170, 170), focus), 1.2f);
+        g.DrawPath(pen, path);
+    }
 }
 
 sealed class TabStrip : Control
@@ -100,125 +163,155 @@ sealed class TabStrip : Control
     public event Action<BrowserTab>? TabClosed;
     public event Action? NewTabRequested;
 
-    int hoverTab = -1;
+    int hoverTab = -1, hoverButton = -1;
     bool hoverClose, hoverPlus;
+    float plusGlow, spin;
+    readonly float[] buttonGlow = new float[3];
+    readonly Image logo;
+    readonly System.Windows.Forms.Timer timer = new() { Interval = 15, Enabled = true };
 
     public TabStrip()
     {
         SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer |
                  ControlStyles.UserPaint | ControlStyles.ResizeRedraw, true);
         BackColor = Theme.Strip;
-        Font = new Font("Segoe UI", 10f);
+        Dock = DockStyle.Top;
+        Font = new Font("Segoe UI", 9.5f);
+        using (var s = Pages.Res("logo.png")) logo = new Bitmap(Image.FromStream(s), 64, 64);
+        timer.Tick += (_, _) => Animate();
+    }
+
+    void Animate()
+    {
+        bool dirty = Ui.Step(ref plusGlow, hoverPlus ? 1 : 0);
+        for (int i = 0; i < 3; i++) dirty |= Ui.Step(ref buttonGlow[i], hoverButton == i ? 1 : 0);
+        for (int i = 0; i < Tabs.Count; i++)
+        {
+            var t = Tabs[i];
+            dirty |= Ui.Step(ref t.Grow, 1) | Ui.Step(ref t.Glow, t == Active ? 1 : i == hoverTab ? 0.5f : 0);
+            if (t.Loading) { spin = (spin + 9) % 360; dirty = true; }
+        }
+        if (dirty) Invalidate();
     }
 
     int P(int v) => (int)Math.Round(v * DeviceDpi / 96.0);
-    int TabW => Tabs.Count == 0 ? 0 : Math.Clamp((Width - P(64)) / Tabs.Count - P(2), P(100), P(240));
-    Rectangle TabRect(int i) => new Rectangle(P(8) + i * (TabW + P(2)), P(6), TabW, P(34));
-    Rectangle CloseRect(int i) { var r = TabRect(i); return new Rectangle(r.Right - P(26), r.Top + P(8), P(18), P(18)); }
-    Rectangle PlusRect => new Rectangle(P(8) + Tabs.Count * (TabW + P(2)) + P(4), P(8), P(28), P(28));
+    int TabW => Tabs.Count == 0 ? 0 : Math.Clamp((Width - P(240)) / Tabs.Count - P(4), P(60), P(240));
+    int Left(int index)
+    {
+        int x = P(8);
+        for (int j = 0; j < index; j++) x += (int)(TabW * Tabs[j].Grow) + P(4);
+        return x;
+    }
+    Rectangle TabRect(int i) => new(Left(i), P(7), (int)(TabW * Tabs[i].Grow), P(32));
+    Rectangle CloseRect(int i) { var r = TabRect(i); return new(r.Right - P(28), r.Top + (r.Height - P(20)) / 2, P(20), P(20)); }
+    Rectangle PlusRect => new(Left(Tabs.Count) + P(2), P(9), P(28), P(28));
+    Rectangle ButtonRect(int i) => new(Width - P(46) * (3 - i), 0, P(46), P(44));
 
     int HitTab(Point p)
     {
         for (int i = 0; i < Tabs.Count; i++) if (TabRect(i).Contains(p)) return i;
         return -1;
     }
-
-    static GraphicsPath TopRound(Rectangle r, int d)
+    int HitButton(Point p)
     {
-        var p = new GraphicsPath();
-        p.AddArc(r.Left, r.Top, d, d, 180, 90);
-        p.AddArc(r.Right - d, r.Top, d, d, 270, 90);
-        p.AddLine(r.Right, r.Bottom, r.Left, r.Bottom);
-        p.CloseFigure();
-        return p;
+        for (int i = 0; i < 3; i++) if (ButtonRect(i).Contains(p)) return i;
+        return -1;
+    }
+
+    // Let empty space and the top edge fall through to the form, so it can drag and resize.
+    protected override void WndProc(ref Message m)
+    {
+        base.WndProc(ref m);
+        if (m.Msg != 0x84) return; // WM_NCHITTEST
+        var p = PointToClient(new Point(unchecked((int)(long)m.LParam)));
+        bool topEdge = p.Y < P(5) && FindForm()?.WindowState != FormWindowState.Maximized;
+        if (topEdge || (HitTab(p) < 0 && !PlusRect.Contains(p) && HitButton(p) < 0)) m.Result = -1;
     }
 
     protected override void OnMouseMove(MouseEventArgs e)
     {
         base.OnMouseMove(e);
-        int h = HitTab(e.Location);
-        bool c = h >= 0 && CloseRect(h).Contains(e.Location);
-        bool pl = PlusRect.Contains(e.Location);
-        if (h != hoverTab || c != hoverClose || pl != hoverPlus)
-        {
-            hoverTab = h; hoverClose = c; hoverPlus = pl;
-            Invalidate();
-        }
+        hoverButton = HitButton(e.Location);
+        hoverTab = HitTab(e.Location);
+        hoverClose = hoverTab >= 0 && CloseRect(hoverTab).Contains(e.Location);
+        hoverPlus = PlusRect.Contains(e.Location);
+        Invalidate();
     }
 
     protected override void OnMouseLeave(EventArgs e)
     {
         base.OnMouseLeave(e);
-        hoverTab = -1; hoverClose = false; hoverPlus = false;
-        Invalidate();
+        hoverTab = hoverButton = -1;
+        hoverClose = hoverPlus = false;
     }
 
     protected override void OnMouseDown(MouseEventArgs e)
     {
         base.OnMouseDown(e);
+        bool left = e.Button == MouseButtons.Left;
+        int button = HitButton(e.Location);
+        if (button >= 0 && left && FindForm() is { } f)
+        {
+            if (button == 0) f.WindowState = FormWindowState.Minimized;
+            else if (button == 1) f.WindowState = f.WindowState == FormWindowState.Maximized ? FormWindowState.Normal : FormWindowState.Maximized;
+            else f.Close();
+            return;
+        }
         int h = HitTab(e.Location);
         if (h >= 0)
         {
             var t = Tabs[h];
-            if (e.Button == MouseButtons.Middle || (e.Button == MouseButtons.Left && CloseRect(h).Contains(e.Location)))
-                TabClosed?.Invoke(t);
-            else if (e.Button == MouseButtons.Left)
-                TabSelected?.Invoke(t);
+            if (e.Button == MouseButtons.Middle || (left && CloseRect(h).Contains(e.Location))) TabClosed?.Invoke(t);
+            else if (left) TabSelected?.Invoke(t);
         }
-        else if (e.Button == MouseButtons.Left && PlusRect.Contains(e.Location))
-        {
-            NewTabRequested?.Invoke();
-        }
+        else if (left && PlusRect.Contains(e.Location)) NewTabRequested?.Invoke();
     }
 
     protected override void OnPaint(PaintEventArgs e)
     {
         var g = e.Graphics;
         g.SmoothingMode = SmoothingMode.AntiAlias;
+        g.InterpolationMode = InterpolationMode.HighQualityBicubic;
         g.Clear(BackColor);
+        float em = P(10);
         for (int i = 0; i < Tabs.Count; i++)
         {
             var t = Tabs[i];
             var r = TabRect(i);
-            bool act = t == Active;
-            if (act || i == hoverTab)
+            if (r.Width < P(40)) continue;
+            var fill = Ui.Mix(Color.Black, Color.FromArgb(32, 32, 32), t.Glow);
+            using (var path = MainForm.Round(r, P(18)))
+            using (var br = new SolidBrush(fill)) g.FillPath(br, path);
+            var ir = new Rectangle(r.Left + P(12), r.Top + (r.Height - P(16)) / 2, P(16), P(16));
+            if (t.Loading)
             {
-                using var path = TopRound(r, P(10));
-                using var br = new SolidBrush(act ? Theme.Bar : Color.FromArgb(44, 45, 49));
-                g.FillPath(br, path);
+                using var pen = new Pen(Theme.Text, P(2)) { StartCap = LineCap.Round, EndCap = LineCap.Round };
+                g.DrawArc(pen, ir, spin, 260);
             }
-            var ir = new Rectangle(r.Left + P(10), r.Top + P(9), P(16), P(16));
-            if (t.Icon != null) g.DrawImage(t.Icon, ir);
-            else
-            {
-                using var pen = new Pen(Theme.Muted, 1.3f);
-                g.DrawEllipse(pen, ir);
-                g.DrawLine(pen, ir.Left, ir.Top + ir.Height / 2, ir.Right, ir.Top + ir.Height / 2);
-            }
-            var tr = new Rectangle(r.Left + P(32), r.Top, Math.Max(10, r.Width - P(32) - P(30)), r.Height);
-            TextRenderer.DrawText(g, t.Title, Font, tr, act ? Theme.Text : Theme.Muted,
-                TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix | TextFormatFlags.Left);
+            else g.DrawImage(t.Icon ?? logo, ir);
+            var tr = new Rectangle(r.Left + P(36), r.Top, Math.Max(1, r.Width - P(68)), r.Height);
+            TextRenderer.DrawText(g, t.Title, Font, tr, t == Active ? Theme.Text : Theme.Muted,
+                TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
             var cr = CloseRect(i);
             if (hoverTab == i && hoverClose)
             {
                 using var hb = new SolidBrush(Theme.Hover);
                 g.FillEllipse(hb, cr);
             }
-            using var xp = new Pen(act || hoverTab == i ? Theme.Text : Theme.Muted, 1.5f);
-            int m = P(5);
-            g.DrawLine(xp, cr.Left + m, cr.Top + m, cr.Right - m, cr.Bottom - m);
-            g.DrawLine(xp, cr.Left + m, cr.Bottom - m, cr.Right - m, cr.Top + m);
+            Ui.Glyph(g, "\uE8BB", cr, t == Active || hoverTab == i ? Theme.Text : Theme.Muted, P(8));
         }
         var pr = PlusRect;
-        if (hoverPlus)
+        using (var pb = new SolidBrush(Ui.Mix(Color.Black, Theme.Hover, plusGlow))) g.FillEllipse(pb, pr);
+        Ui.Glyph(g, "\uE710", pr, Theme.Text, P(12));
+        bool max = FindForm()?.WindowState == FormWindowState.Maximized;
+        string[] glyphs = { "\uE921", max ? "\uE923" : "\uE922", "\uE8BB" };
+        for (int i = 0; i < 3; i++)
         {
-            using var hb = new SolidBrush(Theme.Hover);
-            g.FillEllipse(hb, pr);
+            using var hb = new SolidBrush(Ui.Mix(Color.Black, i == 2 ? Color.FromArgb(196, 43, 28) : Color.FromArgb(45, 45, 45), buttonGlow[i]));
+            g.SmoothingMode = SmoothingMode.None;
+            g.FillRectangle(hb, ButtonRect(i));
+            Ui.Glyph(g, glyphs[i], ButtonRect(i), Theme.Text, em);
         }
-        using var pp = new Pen(Theme.Text, 1.6f);
-        int c = P(8);
-        g.DrawLine(pp, pr.Left + c, pr.Top + pr.Height / 2, pr.Right - c, pr.Top + pr.Height / 2);
-        g.DrawLine(pp, pr.Left + pr.Width / 2, pr.Top + c, pr.Left + pr.Width / 2, pr.Bottom - c);
     }
 }
 
@@ -226,6 +319,9 @@ sealed class DarkColors : ProfessionalColorTable
 {
     static readonly Color Sel = Color.FromArgb(72, 74, 80);
     public override Color MenuItemSelected => Sel;
+    public override Color CheckBackground => Color.Silver;
+    public override Color CheckSelectedBackground => Color.White;
+    public override Color CheckPressedBackground => Color.White;
     public override Color MenuItemSelectedGradientBegin => Sel;
     public override Color MenuItemSelectedGradientEnd => Sel;
     public override Color MenuItemBorder => Sel;
@@ -238,19 +334,89 @@ sealed class DarkColors : ProfessionalColorTable
     public override Color SeparatorLight => Color.FromArgb(80, 82, 88);
 }
 
+sealed class RoundButton : Button
+{
+    float glow;
+    bool hover, down;
+    readonly System.Windows.Forms.Timer timer = new() { Interval = 15 };
+
+    public RoundButton() => timer.Tick += (_, _) => { if (Ui.Step(ref glow, hover ? 1 : 0)) Invalidate(); else timer.Stop(); };
+    protected override void OnMouseEnter(EventArgs e) { hover = true; timer.Start(); base.OnMouseEnter(e); }
+    protected override void OnMouseLeave(EventArgs e) { hover = down = false; timer.Start(); base.OnMouseLeave(e); }
+    protected override void OnMouseDown(MouseEventArgs e) { down = true; base.OnMouseDown(e); Invalidate(); }
+    protected override void OnMouseUp(MouseEventArgs e) { down = false; base.OnMouseUp(e); Invalidate(); }
+
+    protected override void OnPaint(PaintEventArgs e)
+    {
+        var g = e.Graphics;
+        g.Clear(BackColor);
+        g.SmoothingMode = SmoothingMode.AntiAlias;
+        if (Enabled && glow > 0)
+        {
+            using var br = new SolidBrush(Ui.Mix(BackColor, Theme.Hover, glow));
+            g.FillEllipse(br, 0, 0, Width - 1, Height - 1);
+        }
+        float em = (down ? 13.5f : 15f) * DeviceDpi / 96f;
+        Ui.Glyph(g, Text, new RectangleF(0, 0, Width - 1, Height - 1),
+            Enabled ? ForeColor : Color.FromArgb(105, 105, 105), em);
+    }
+}
+
+sealed class DarkRenderer : ToolStripProfessionalRenderer
+{
+    public DarkRenderer() : base(new DarkColors()) { RoundedEdges = true; }
+
+    // The default draws disabled items (such as Undo and Redo) almost black.
+    protected override void OnRenderItemText(ToolStripItemTextRenderEventArgs e)
+    {
+        var color = e.Item.Enabled ? Theme.Text : Color.FromArgb(140, 140, 140);
+        TextRenderer.DrawText(e.Graphics, e.Text, e.TextFont, e.TextRectangle, color, e.TextFormat);
+    }
+
+    protected override void OnRenderToolStripBorder(ToolStripRenderEventArgs e)
+    {
+        e.Graphics.SmoothingMode = SmoothingMode.AntiAlias;
+        using var path = MainForm.Round(new Rectangle(0, 0, e.ToolStrip.Width - 1, e.ToolStrip.Height - 1), 16);
+        using var pen = new Pen(Color.FromArgb(80, 80, 80));
+        e.Graphics.DrawPath(pen, path);
+    }
+
+    public static void RoundCorners(ToolStripDropDown m) => m.Opened += (_, _) =>
+    {
+        using var path = MainForm.Round(new Rectangle(0, 0, m.Width, m.Height), 16);
+        m.Region = new Region(path);
+        if (!Ui.Animate) return;
+        m.Opacity = 0;
+        var timer = new System.Windows.Forms.Timer { Interval = 15, Enabled = true };
+        timer.Tick += (_, _) =>
+        {
+            if (m.IsDisposed || (m.Opacity = Math.Min(1, m.Opacity + 0.18)) >= 1) timer.Dispose();
+        };
+    };
+}
+
 static class Pages
 {
     const string Css = """
         *{box-sizing:border-box}
-        body{margin:0;background:#202124;color:#e8eaed;font:16px 'Segoe UI',system-ui,sans-serif}
+        body{margin:0;background:#000;color:#e8eaed;font:16px 'Segoe UI',system-ui,sans-serif}
         a{color:#8ab4f8;text-decoration:none}a:hover{text-decoration:underline}
-        .start{max-width:640px;margin:14vh auto 0;padding:0 20px;text-align:center}
+        .brand{position:fixed;top:30px;left:40px;display:flex;align-items:center;gap:12px;font-size:30px;animation:in .5s ease both}
+        .brand img{width:56px;height:56px}
+        @keyframes in{from{opacity:0;transform:translateY(10px)}}
+        .start{animation:in .45s .08s ease both}
+        input,.tile,button{transition:border-color .2s,background .2s,box-shadow .2s,transform .2s}
+        input:focus{box-shadow:0 0 0 4px #ffffff14}
+        .tile:hover{transform:translateY(-3px)}
+        @media(prefers-reduced-motion:reduce){*{animation:none!important;transition:none!important}}
+        .start{max-width:640px;margin:32vh auto 0;padding:0 20px;text-align:center}
+        .logo{width:150px;margin:0 0 24px;mix-blend-mode:screen}
         h1{font-weight:500;font-size:44px;margin:0 0 28px;letter-spacing:.5px}
-        input{width:100%;height:50px;border-radius:25px;border:1px solid #5f6368;background:#303134;color:#e8eaed;padding:0 22px;font-size:17px;outline:none}
-        input:focus{border-color:#8ab4f8}
+        input{width:100%;height:50px;border-radius:25px;border:1px solid #5f6368;background:#000;color:#e8eaed;padding:0 22px;font-size:17px;outline:none}
+        input:focus{border-color:#aaa}
         .tiles{display:grid;grid-template-columns:repeat(4,1fr);gap:14px;margin-top:38px}
         .tile{display:flex;flex-direction:column;align-items:center;gap:8px;padding:14px 6px;border-radius:12px;color:#e8eaed;font-size:13px}
-        .tile:hover{background:#303134;text-decoration:none}
+        .tile:hover{background:#161616;text-decoration:none}
         .dot{width:46px;height:46px;border-radius:50%;background:#3c4043;display:flex;align-items:center;justify-content:center;font-size:20px;font-weight:600}
         .list{max-width:900px;margin:0 auto;padding:30px 20px}
         .list h1{font-size:28px;text-align:left;margin-bottom:18px}
@@ -267,6 +433,15 @@ static class Pages
         </script>
         """;
 
+    public static Stream Res(string name) => typeof(Pages).Assembly.GetManifestResourceStream(name)!;
+
+    static string Asset(string name)
+    {
+        using var m = new MemoryStream();
+        using (var s = Res(name)) s.CopyTo(m);
+        return (name.EndsWith(".png") ? "data:image/png;base64," : "data:image/jpeg;base64,") + Convert.ToBase64String(m.ToArray());
+    }
+
     static string E(string s) => WebUtility.HtmlEncode(s);
 
     static string Doc(string title, string body) =>
@@ -282,23 +457,15 @@ static class Pages
     public static string Start(Store store)
     {
         var tiles = new StringBuilder();
-        IEnumerable<(string, string)> items = store.Bookmarks.Count > 0
-            ? store.Bookmarks.Take(8).Select(b => (b.Title, b.Url))
-            : new[]
-            {
-                ("Google", "https://www.google.com"), ("YouTube", "https://www.youtube.com"),
-                ("Wikipedia", "https://en.wikipedia.org"), ("GitHub", "https://github.com"),
-                ("Reddit", "https://www.reddit.com"), ("Hacker News", "https://news.ycombinator.com"),
-                ("Maps", "https://maps.google.com"), ("Gmail", "https://mail.google.com"),
-            };
+        var items = store.Bookmarks.Take(8).Select(b => (b.Title, b.Url));
         foreach (var (name, url) in items)
         {
             var label = name.Length > 16 ? name.Substring(0, 15) + "..." : name;
             tiles.Append("<a class=\"tile\" href=\"" + E(url) + "\"><span class=\"dot\">" + E(Letter(name, url)) +
                          "</span><span>" + E(label) + "</span></a>");
         }
-        var body = "<main class=\"start\"><h1>Hydrogen</h1><form action=\"https://www.google.com/search\" method=\"get\">" +
-                   "<input name=\"q\" autofocus autocomplete=\"off\" placeholder=\"Search Google or type a URL\"></form>" +
+        var body = "<style>body{background:#000 url(" + Asset("background.jpg") + ") center/cover fixed}</style><div class=\"brand\"><img src=\"" + Asset("logo.png") + "\">hydrogen</div><main class=\"start\"><form action=\"https://search.brave.com/search\" method=\"get\">" +
+                   "<input name=\"q\" autofocus autocomplete=\"off\" placeholder=\"Search Brave or type a URL\"></form>" +
                    "<div class=\"tiles\">" + tiles + "</div></main>" + Js;
         return Doc("New Tab", body);
     }
@@ -320,8 +487,118 @@ static class Pages
         return Doc(title, sb.ToString());
     }
 
-    public static string History(Store s) => List("History", s.History.Take(500), true);
+    public static readonly string Token = Guid.NewGuid().ToString("N");
+
+    public static string History(Store s)
+    {
+        var sb = new StringBuilder("<div class=\"list\"><h1>History</h1><p><button data-m=\"all\">Clear all history</button></p>");
+        foreach (var en in s.History.Take(500))
+            sb.Append("<div class=\"row\"><span class=\"when\">" + E(DateTimeOffset.FromUnixTimeSeconds(en.Time).ToLocalTime().ToString("g")) +
+                "</span><span style=\"flex:1;min-width:0\"><a href=\"" + E(en.Url) + "\">" + E(string.IsNullOrWhiteSpace(en.Title) ? en.Url : en.Title) +
+                "</a><div class=\"url\">" + E(en.Url) + "</div></span><button data-m=\"one\" data-u=\"" + E(en.Url) + "\">Remove</button></div>");
+        if (s.History.Count == 0) sb.Append("<p class=\"empty\">Nothing here yet.</p>");
+        sb.Append("</div><style>button{background:#000;color:#eee;border:1px solid #555;border-radius:6px;padding:4px 12px;cursor:pointer}</style>");
+        sb.Append("<script>onclick=e=>{const b=e.target.closest('button');if(!b)return;const all=b.dataset.m=='all';chrome.webview.postMessage(['" + Token +
+            "',b.dataset.m,b.dataset.u||'']);if(all)document.querySelectorAll('.row').forEach(r=>r.remove());else b.closest('.row').remove()}</script>");
+        return Doc("History", sb.ToString());
+    }
     public static string Bookmarks(Store s) => List("Bookmarks", s.Bookmarks, false);
+}
+
+sealed class Inspector : Form
+{
+    public static TextBox Output() => new()
+    {
+        Multiline = true, ReadOnly = true, Dock = DockStyle.Fill, ScrollBars = ScrollBars.Both, WordWrap = false,
+        BackColor = Color.Black, ForeColor = Theme.Text, BorderStyle = BorderStyle.None, Font = new Font("Consolas", 10f),
+        MaxLength = 0,
+    };
+
+    public Inspector(CoreWebView2 core)
+    {
+        Text = "Hydrogen Developer Tools";
+        Size = new Size(900, 560);
+        BackColor = Color.Black;
+        var tabs = new TabControl { Dock = DockStyle.Fill };
+        TextBox Page(string name)
+        {
+            var page = new TabPage(name) { BackColor = Color.Black };
+            var box = Output();
+            page.Controls.Add(box);
+            tabs.TabPages.Add(page);
+            return box;
+        }
+        var console = Page("Console");
+        var network = Page("Network");
+        var source = Page("Source");
+        var input = new TextBox
+        {
+            Dock = DockStyle.Bottom, BackColor = Color.FromArgb(18, 18, 18), ForeColor = Theme.Text,
+            Font = new Font("Consolas", 11f), PlaceholderText = "Run JavaScript on this page, then press Enter",
+        };
+        console.Parent!.Controls.Add(input);
+        Controls.Add(tabs);
+
+        void Log(TextBox box, string line) { if (!box.IsDisposed) box.AppendText(line + "\r\n"); }
+        static string Value(JsonElement r) =>
+            r.TryGetProperty("value", out var v) ? v.ToString()
+            : r.TryGetProperty("description", out var d) ? d.ToString() : r.GetProperty("type").ToString();
+        async Task<string> Eval(string js)
+        {
+            try
+            {
+                var json = await core.CallDevToolsProtocolMethodAsync("Runtime.evaluate",
+                    JsonSerializer.Serialize(new { expression = js, returnByValue = true, replMode = true }));
+                using var doc = JsonDocument.Parse(json);
+                return Value(doc.RootElement.GetProperty("result"));
+            }
+            catch (Exception ex) { return ex.Message; }
+        }
+
+        input.KeyDown += async (_, e) =>
+        {
+            if (e.KeyCode != Keys.Enter) return;
+            e.SuppressKeyPress = true;
+            var js = input.Text;
+            input.Clear();
+            Log(console, "> " + js);
+            Log(console, await Eval(js));
+        };
+
+        var logs = core.GetDevToolsProtocolEventReceiver("Runtime.consoleAPICalled");
+        void OnLog(object? o, CoreWebView2DevToolsProtocolEventReceivedEventArgs e)
+        {
+            using var doc = JsonDocument.Parse(e.ParameterObjectAsJson);
+            Log(console, string.Join(" ", doc.RootElement.GetProperty("args").EnumerateArray().Select(Value)));
+        }
+        void OnResponse(object? o, CoreWebView2WebResourceResponseReceivedEventArgs e) =>
+            Log(network, $"{e.Response.StatusCode}  {e.Request.Method}  {e.Request.Uri}");
+
+        logs.DevToolsProtocolEventReceived += OnLog;
+        core.WebResourceResponseReceived += OnResponse;
+        FormClosed += (_, _) =>
+        {
+            try
+            {
+                logs.DevToolsProtocolEventReceived -= OnLog;
+                core.WebResourceResponseReceived -= OnResponse;
+            }
+            catch { }
+        };
+        Shown += async (_, _) =>
+        {
+            Log(console, "Connected to " + core.DocumentTitle);
+            Log(network, "Reload the page to record its requests.");
+            input.Focus();
+            try { await core.CallDevToolsProtocolMethodAsync("Runtime.enable", "{}"); }
+            catch (Exception ex) { Log(console, ex.Message); }
+        };
+        tabs.SelectedIndexChanged += async (_, _) =>
+        {
+            if (tabs.SelectedIndex == 2)
+                source.Text = (await Eval("document.documentElement.outerHTML")).ReplaceLineEndings("\r\n");
+        };
+    }
 }
 
 sealed class MainForm : Form
@@ -333,7 +610,7 @@ sealed class MainForm : Form
     readonly TabStrip strip = new();
     readonly Panel content = new() { Dock = DockStyle.Fill, BackColor = Theme.Strip };
     readonly Panel bar = new() { Dock = DockStyle.Top, BackColor = Theme.Bar };
-    readonly Panel omni = new() { BackColor = Theme.Field };
+    readonly Pill omni = new() { BackColor = Color.Black };
     readonly TextBox addr = new()
     {
         BorderStyle = BorderStyle.None,
@@ -349,10 +626,55 @@ sealed class MainForm : Form
 
     BrowserTab? Active => strip.Active;
 
+    [System.Runtime.InteropServices.DllImport("dwmapi.dll")]
+    static extern int DwmSetWindowAttribute(IntPtr hwnd, int attr, ref int value, int size);
+
+    [System.Runtime.InteropServices.DllImport("user32.dll")]
+    static extern bool IsZoomed(IntPtr hwnd);
+    [System.Runtime.InteropServices.DllImport("user32.dll")]
+    static extern int GetSystemMetricsForDpi(int index, uint dpi);
+    [System.Runtime.InteropServices.DllImport("user32.dll")]
+    static extern bool SetWindowPos(IntPtr hwnd, IntPtr after, int x, int y, int w, int h, uint flags);
+
+    // Removes the Windows title bar (tabs take its place) while keeping resize borders and snapping.
+    protected override void WndProc(ref Message m)
+    {
+        if (m.Msg == 0x83 && m.WParam != IntPtr.Zero && !full) // WM_NCCALCSIZE
+        {
+            int top = System.Runtime.InteropServices.Marshal.ReadInt32(m.LParam, 4);
+            base.WndProc(ref m);
+            if (IsZoomed(Handle))
+                top += GetSystemMetricsForDpi(33, (uint)DeviceDpi) + GetSystemMetricsForDpi(92, (uint)DeviceDpi);
+            System.Runtime.InteropServices.Marshal.WriteInt32(m.LParam, 4, top);
+            return;
+        }
+        base.WndProc(ref m);
+        if (m.Msg == 0x84 && m.Result == 1 && !full) // WM_NCHITTEST on the client area
+        {
+            var p = PointToClient(new Point(unchecked((int)(long)m.LParam)));
+            if (p.Y < Dpi(5) && !IsZoomed(Handle)) m.Result = 12; // top edge
+            else if (p.Y < strip.Height) m.Result = 2; // caption
+        }
+    }
+
+    protected override void OnHandleCreated(EventArgs e)
+    {
+        base.OnHandleCreated(e);
+        int dark = 1, black = 0;
+        DwmSetWindowAttribute(Handle, 20, ref dark, sizeof(int));  // dark title bar
+        DwmSetWindowAttribute(Handle, 35, ref black, sizeof(int)); // black caption (Windows 11)
+        SetWindowPos(Handle, IntPtr.Zero, 0, 0, 0, 0, 0x27); // apply the new frame
+    }
+
     public MainForm(string? arg)
     {
         startArg = arg;
         Text = "Hydrogen";
+        using (var s = Pages.Res("logo.png"))
+        using (var img = Image.FromStream(s))
+        using (var bmp = new Bitmap(img, 64, 64))
+            Icon = System.Drawing.Icon.FromHandle(bmp.GetHicon());
+        if (store.ClearOnExit) store.History.Clear();
         BackColor = Theme.Strip;
         Size = new Size(1360, 860);
         MinimumSize = new Size(640, 420);
@@ -367,7 +689,7 @@ sealed class MainForm : Form
             if (c == null) return;
             if (Active!.Loading) c.Stop(); else c.Reload();
         });
-        home = Glyph("", "Home", (_, _) => Navigate("https://www.google.com"));
+        home = Glyph("", "Home", (_, _) => Active?.View.CoreWebView2?.NavigateToString(Pages.Start(store)));
         star = Glyph("", "Bookmark this tab (Ctrl+D)", (_, _) => ToggleBookmark());
         star.BackColor = Theme.Field;
         star.FlatAppearance.MouseOverBackColor = Theme.Hover;
@@ -389,7 +711,8 @@ sealed class MainForm : Form
             if (e.KeyCode == Keys.Enter) { e.SuppressKeyPress = true; Navigate(addr.Text); }
             else if (e.KeyCode == Keys.Escape) { addr.Text = Active?.Url ?? ""; }
         };
-        addr.GotFocus += (_, _) => BeginInvoke(new Action(addr.SelectAll));
+        addr.GotFocus += (_, _) => { omni.SetFocus(true); BeginInvoke(new Action(addr.SelectAll)); };
+        addr.LostFocus += (_, _) => omni.SetFocus(false);
 
         strip.TabSelected += Activate;
         strip.TabClosed += CloseTab;
@@ -397,7 +720,7 @@ sealed class MainForm : Form
 
         bar.Resize += (_, _) => LayoutBar();
         Shown += async (_, _) => { ApplyDpi(); await StartAsync(); };
-        FormClosing += (_, _) => store.Save();
+        FormClosing += (_, _) => { if (store.ClearOnExit) store.History.Clear(); store.Save(); };
     }
 
     int Dpi(int v) => (int)Math.Round(v * DeviceDpi / 96.0);
@@ -413,11 +736,11 @@ sealed class MainForm : Form
         strip.Height = Dpi(44);
         bar.Height = Dpi(46);
         foreach (var b in new[] { back, fwd, reload, home, menuBtn }) b.Size = new Size(Dpi(36), Dpi(36));
-        star.Size = new Size(Dpi(32), Dpi(32));
+        star.Size = new Size(Dpi(28), Dpi(28));
         LayoutBar();
     }
 
-    static GraphicsPath Round(Rectangle r, int d)
+    internal static GraphicsPath Round(Rectangle r, int d)
     {
         var p = new GraphicsPath();
         p.AddArc(r.Left, r.Top, d, d, 180, 90);
@@ -436,16 +759,15 @@ sealed class MainForm : Form
         int right = bar.ClientSize.Width - Dpi(52);
         int h = Dpi(34);
         omni.SetBounds(x + Dpi(6), Dpi(6), Math.Max(Dpi(120), right - x - Dpi(6)), h);
-        star.Location = new Point(omni.Width - star.Width - Dpi(2), (omni.Height - star.Height) / 2);
+        star.Location = new Point(omni.Width - star.Width - (h - star.Width) / 2, (omni.Height - star.Height) / 2);
         addr.Width = Math.Max(40, omni.Width - star.Width - Dpi(30));
         addr.Location = new Point(Dpi(16), (omni.Height - addr.Height) / 2);
-        using var path = Round(new Rectangle(0, 0, omni.Width, omni.Height), omni.Height);
-        omni.Region = new Region(path);
+        omni.Invalidate();
     }
 
     Button Glyph(string glyph, string tip, EventHandler click)
     {
-        var b = new Button
+        var b = new RoundButton
         {
             Text = glyph,
             Font = new Font("Segoe MDL2 Assets", 12f),
@@ -469,7 +791,7 @@ sealed class MainForm : Form
     {
         var m = new ContextMenuStrip
         {
-            Renderer = new ToolStripProfessionalRenderer(new DarkColors()),
+            Renderer = new DarkRenderer(),
             BackColor = Theme.Bar,
             ForeColor = Theme.Text,
             Font = new Font("Segoe UI", 10.5f),
@@ -485,12 +807,36 @@ sealed class MainForm : Form
         m.Items.Add(new ToolStripSeparator());
         Item("History", "Ctrl+H", () => _ = OpenInNewTab(Pages.History(store)));
         Item("Bookmarks", "", () => _ = OpenInNewTab(Pages.Bookmarks(store)));
-        Item("Downloads", "", () => Active?.View.CoreWebView2?.OpenDefaultDownloadDialog());
+        Item("Downloads", "Ctrl+J", ShowDownloads);
         m.Items.Add(new ToolStripSeparator());
-        Item("Print...", "Ctrl+P", () => Active?.View.CoreWebView2?.ShowPrintUI(CoreWebView2PrintDialogKind.Browser));
-        Item("Developer tools", "F12", () => Active?.View.CoreWebView2?.OpenDevToolsWindow());
+        Item("Print...", "Ctrl+P", Print);
+        Item("Developer tools", "F12", OpenInspector);
         Item("Full screen", "F11", () => SetFullscreen(!full));
         m.Items.Add(new ToolStripSeparator());
+        var priv = new ToolStripMenuItem("Privacy and security") { ForeColor = Theme.Text };
+        var drop = (ToolStripDropDownMenu)priv.DropDown;
+        drop.ShowImageMargin = false;
+        drop.ShowCheckMargin = true;
+        drop.BackColor = Theme.Bar;
+        drop.Renderer = new DarkRenderer();
+        DarkRenderer.RoundCorners(drop);
+        void Toggle(string text, bool on, Action<bool> set)
+        {
+            var it = new ToolStripMenuItem(text) { ForeColor = Theme.Text, CheckOnClick = true, Checked = on };
+            it.CheckedChanged += (_, _) =>
+            {
+                set(it.Checked);
+                store.Save();
+                foreach (var t in strip.Tabs) if (t.View.CoreWebView2 is { } c) ApplyPrivacy(c);
+            };
+            priv.DropDownItems.Add(it);
+        }
+        Toggle("HTTPS-only mode", store.HttpsOnly, v => store.HttpsOnly = v);
+        Toggle("Strict tracker blocking", store.BlockTrackers, v => store.BlockTrackers = v);
+        Toggle("Block camera, mic, location, notifications", store.BlockPermissions, v => store.BlockPermissions = v);
+        Toggle("Send Global Privacy Control", store.SendGpc, v => store.SendGpc = v);
+        Toggle("Clear history and site data between sessions", store.ClearOnExit, v => store.ClearOnExit = v);
+        m.Items.Add(priv);
         Item("Clear browsing data...", "", async () =>
         {
             if (MessageBox.Show("Delete history, cookies, cache and site data?", "Hydrogen",
@@ -502,8 +848,18 @@ sealed class MainForm : Form
         });
         m.Items.Add(new ToolStripSeparator());
         Item("Exit", "", Close);
+        DarkRenderer.RoundCorners(m);
         return m;
     }
+
+    void ApplyPrivacy(CoreWebView2 c)
+    {
+        c.Profile.PreferredTrackingPreventionLevel = store.BlockTrackers
+            ? CoreWebView2TrackingPreventionLevel.Strict : CoreWebView2TrackingPreventionLevel.Balanced;
+        c.Settings.IsReputationCheckingRequired = true;
+    }
+
+    bool cleared;
 
     async Task StartAsync()
     {
@@ -540,7 +896,7 @@ sealed class MainForm : Form
         bool ip = System.Text.RegularExpressions.Regex.IsMatch(s, @"^\d{1,3}(\.\d{1,3}){3}(:\d+)?(/.*)?$");
         if (!s.Contains(' ') && (local || ip)) return "http://" + s;
         if (!s.Contains(' ') && s.Contains('.')) return "https://" + s;
-        return "https://www.google.com/search?q=" + Uri.EscapeDataString(s);
+        return "https://search.brave.com/search?q=" + Uri.EscapeDataString(s);
     }
 
     void Navigate(string input)
@@ -548,7 +904,7 @@ sealed class MainForm : Form
         var c = Active?.View.CoreWebView2;
         if (c == null) return;
         try { c.Navigate(ToUrl(input)); }
-        catch { c.Navigate("https://www.google.com/search?q=" + Uri.EscapeDataString(input)); }
+        catch { c.Navigate("https://search.brave.com/search?q=" + Uri.EscapeDataString(input)); }
         c.GetType();
         Active!.View.Focus();
     }
@@ -561,7 +917,7 @@ sealed class MainForm : Form
         var t = new BrowserTab();
         t.View.Dock = DockStyle.Fill;
         t.View.Visible = false;
-        t.View.DefaultBackgroundColor = Theme.Strip;
+        t.View.DefaultBackgroundColor = Color.Black;
         strip.Tabs.Add(t);
         content.Controls.Add(t.View);
         Activate(t);
@@ -619,8 +975,7 @@ sealed class MainForm : Form
         }
         var core = t.View.CoreWebView2;
         var s = core.Settings;
-        s.AreDevToolsEnabled = true;
-        s.IsPasswordAutosaveEnabled = true;
+                s.IsPasswordAutosaveEnabled = true;
         s.IsGeneralAutofillEnabled = true;
         s.IsStatusBarEnabled = true;
         s.IsZoomControlEnabled = true;
@@ -640,7 +995,69 @@ sealed class MainForm : Form
             if (t == Active && !addr.Focused) addr.Text = t.Url;
             UpdateNav();
         };
-        core.NavigationStarting += (_, _) => { t.Loading = true; if (t == Active) UpdateNav(); };
+        ApplyPrivacy(core);
+        s.AreDevToolsEnabled = false; // replaces Edge DevTools with Hydrogen's own
+        core.WebMessageReceived += (_, e) =>
+        {
+            try
+            {
+                var m = JsonSerializer.Deserialize<string[]>(e.WebMessageAsJson);
+                if (m == null || m.Length != 3 || m[0] != Pages.Token) return;
+                if (m[1] == "all") store.History.Clear();
+                else store.History.RemoveAll(h => h.Url == m[2]);
+                store.Save();
+            }
+            catch (JsonException) { }
+        };
+        core.DownloadStarting += (_, e) =>
+        {
+            e.Handled = true; // no Edge download popup
+            downloads.Insert(0, e.DownloadOperation);
+            ShowDownloads();
+        };
+        core.ContextMenuRequested += (_, e) => ShowContextMenu(t, e);
+        string upgraded = "";
+        var upgradedAt = DateTime.MinValue;
+        core.NavigationStarting += (_, e) =>
+        {
+            if (store.HttpsOnly && Uri.TryCreate(e.Uri, UriKind.Absolute, out var u) && u.Scheme == "http" &&
+                !u.IsLoopback && u.HostNameType == UriHostNameType.Dns && u.Host.Contains('.'))
+            {
+                e.Cancel = true;
+                // A site that bounces https back to http would loop forever, so stop on a repeat.
+                bool loop = upgraded == e.Uri && DateTime.UtcNow - upgradedAt < TimeSpan.FromSeconds(10);
+                upgraded = e.Uri;
+                upgradedAt = DateTime.UtcNow;
+                var secure = new UriBuilder(u) { Scheme = "https", Port = u.IsDefaultPort ? -1 : u.Port }.Uri.AbsoluteUri;
+                BeginInvoke(new Action(() =>
+                {
+                    if (loop) core.NavigateToString("<body style='background:#000;color:#eee;font:16px Segoe UI;padding:40px'>This site only offers an insecure connection. Turn off HTTPS-only mode to visit it.");
+                    else core.Navigate(secure);
+                }));
+                return;
+            }
+            t.Loading = true;
+            if (t == Active) UpdateNav();
+        };
+        core.PermissionRequested += (_, e) =>
+        {
+            if (store.BlockPermissions && e.PermissionKind is CoreWebView2PermissionKind.Camera
+                or CoreWebView2PermissionKind.Microphone or CoreWebView2PermissionKind.Geolocation
+                or CoreWebView2PermissionKind.Notifications)
+            {
+                e.State = CoreWebView2PermissionState.Deny;
+                e.SavesInProfile = false;
+            }
+        };
+        core.AddWebResourceRequestedFilter("*", CoreWebView2WebResourceContext.Document);
+        core.WebResourceRequested += (_, e) => { if (store.SendGpc) e.Request.Headers.SetHeader("Sec-GPC", "1"); };
+        if (store.ClearOnExit && !cleared)
+        {
+            cleared = true;
+            await core.Profile.ClearBrowsingDataAsync(CoreWebView2BrowsingDataKinds.AllSite |
+                CoreWebView2BrowsingDataKinds.DiskCache | CoreWebView2BrowsingDataKinds.BrowsingHistory |
+                CoreWebView2BrowsingDataKinds.DownloadHistory);
+        }
         core.NavigationCompleted += (_, e) =>
         {
             t.Loading = false;
@@ -690,14 +1107,16 @@ sealed class MainForm : Form
 
     void HookKeys(WebView2 wv)
     {
-        var ctl = typeof(WebView2).GetProperty("CoreWebView2Controller")?.GetValue(wv) as CoreWebView2Controller;
-        if (ctl == null) return;
-        ctl.AcceleratorKeyPressed += (_, e) =>
+        wv.KeyDown += (_, e) =>
         {
-            if (e.KeyEventKind != CoreWebView2KeyEventKind.KeyDown && e.KeyEventKind != CoreWebView2KeyEventKind.SystemKeyDown) return;
-            bool ctrl = (Control.ModifierKeys & Keys.Control) != 0;
-            bool shift = (Control.ModifierKeys & Keys.Shift) != 0;
-            if (HandleHotkey((Keys)e.VirtualKey, ctrl, shift)) e.Handled = true;
+            var key = e.KeyCode;
+            bool ctrl = e.Control, shift = e.Shift;
+            bool ours = key is Keys.F6 or Keys.F11 or Keys.F12 ||
+                (ctrl && key is Keys.T or Keys.W or Keys.L or Keys.D or Keys.H or Keys.J or Keys.P or Keys.Tab) ||
+                (ctrl && shift && key == Keys.I);
+            if (!ours) return;
+            e.Handled = true;
+            BeginInvoke(new Action(() => HandleHotkey(key, ctrl, shift)));
         };
     }
 
@@ -706,6 +1125,9 @@ sealed class MainForm : Form
         if (ctrl && k == Keys.T) { AddTab(null); addr.Focus(); return true; }
         if (ctrl && k == Keys.W) { if (Active != null) CloseTab(Active); return true; }
         if ((ctrl && k == Keys.L) || k == Keys.F6) { addr.Focus(); addr.SelectAll(); return true; }
+        if (k == Keys.F12 || (ctrl && shift && k == Keys.I)) { OpenInspector(); return true; }
+        if (ctrl && k == Keys.J) { ShowDownloads(); return true; }
+        if (ctrl && k == Keys.P) { Print(); return true; }
         if (ctrl && k == Keys.D) { ToggleBookmark(); return true; }
         if (ctrl && k == Keys.H) { _ = OpenInNewTab(Pages.History(store)); return true; }
         if (ctrl && k == Keys.Tab) { CycleTab(shift ? -1 : 1); return true; }
@@ -718,6 +1140,65 @@ sealed class MainForm : Form
         var k = keyData & Keys.KeyCode;
         if (HandleHotkey(k, (keyData & Keys.Control) != 0, (keyData & Keys.Shift) != 0)) return true;
         return base.ProcessCmdKey(ref msg, keyData);
+    }
+
+    readonly List<CoreWebView2DownloadOperation> downloads = new();
+    Form? downloadsWindow;
+
+    void Print() => Active?.View.CoreWebView2?.ShowPrintUI(CoreWebView2PrintDialogKind.System);
+
+    void OpenInspector()
+    {
+        if (Active?.View.CoreWebView2 is not { } c) return;
+        try { new Inspector(c).Show(this); }
+        catch (Exception ex) { MessageBox.Show("Developer tools failed to open:\n" + ex.Message, "Hydrogen"); }
+    }
+
+    void ShowDownloads()
+    {
+        if (downloadsWindow is { IsDisposed: false }) { downloadsWindow.Activate(); return; }
+        var f = new Form { Text = "Downloads - Hydrogen", Size = new Size(Dpi(640), Dpi(360)), BackColor = Color.Black };
+        var box = Inspector.Output();
+        var timer = new System.Windows.Forms.Timer { Interval = 700, Enabled = true };
+        void Refresh()
+        {
+            var text = downloads.Count == 0 ? "No downloads this session." : string.Join("\r\n\r\n", downloads.Select(d =>
+            {
+                try { return $"{System.IO.Path.GetFileName(d.ResultFilePath)}  -  {d.State}  {d.BytesReceived / 1048576.0:0.0} MB\r\n{d.ResultFilePath}"; }
+                catch { return "(tab closed)"; }
+            }));
+            if (box.Text != text) box.Text = text;
+        }
+        timer.Tick += (_, _) => Refresh();
+        f.FormClosed += (_, _) => timer.Dispose();
+        f.Controls.Add(box);
+        Refresh();
+        downloadsWindow = f;
+        f.Show(this);
+    }
+
+    void ShowContextMenu(BrowserTab t, CoreWebView2ContextMenuRequestedEventArgs e)
+    {
+        var keep = new[] { "back", "forward", "reload", "openLinkInNewWindow", "copyLinkLocation", "saveLinkAs",
+            "copyImage", "saveImageAs", "undo", "redo", "cut", "copy", "paste", "selectAll", "saveAs" };
+        var deferral = e.GetDeferral();
+        e.Handled = true;
+        var m = new ContextMenuStrip
+        {
+            Renderer = new DarkRenderer(), BackColor = Color.Black, ShowImageMargin = false,
+        };
+        foreach (var item in e.MenuItems.Where(i => keep.Contains(i.Name)))
+        {
+            var id = item.CommandId;
+            var it = new ToolStripMenuItem(item.Label) { ForeColor = Theme.Text, Enabled = item.IsEnabled };
+            it.Click += (_, _) => e.SelectedCommandId = id;
+            m.Items.Add(it);
+        }
+        m.Items.Add(new ToolStripSeparator());
+        m.Items.Add(new ToolStripMenuItem("Developer tools", null, (_, _) => OpenInspector()) { ForeColor = Theme.Text });
+        DarkRenderer.RoundCorners(m);
+        m.Closed += (_, _) => BeginInvoke(new Action(deferral.Complete));
+        m.Show(t.View, e.Location);
     }
 
     void ToggleBookmark()
