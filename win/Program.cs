@@ -252,7 +252,7 @@ static class Pages
         *{box-sizing:border-box}
         body{margin:0;background:#000;color:#e8eaed;font:16px 'Segoe UI',system-ui,sans-serif}
         a{color:#8ab4f8;text-decoration:none}a:hover{text-decoration:underline}
-        .start{max-width:640px;margin:14vh auto 0;padding:0 20px;text-align:center}
+        .start{max-width:640px;margin:32vh auto 0;padding:0 20px;text-align:center}
         .logo{width:150px;margin:0 0 24px;mix-blend-mode:screen}
         h1{font-weight:500;font-size:44px;margin:0 0 28px;letter-spacing:.5px}
         input{width:100%;height:50px;border-radius:25px;border:1px solid #5f6368;background:#000;color:#e8eaed;padding:0 22px;font-size:17px;outline:none}
@@ -307,8 +307,8 @@ static class Pages
             tiles.Append("<a class=\"tile\" href=\"" + E(url) + "\"><span class=\"dot\">" + E(Letter(name, url)) +
                          "</span><span>" + E(label) + "</span></a>");
         }
-        var body = "<style>body{background:#000 url(" + Asset("background.jpg") + ") left top/cover fixed}</style><main class=\"start\"><img class=\"logo\" alt=\"Hydrogen\" src=\"" + Asset("logo.jpg") + "\"><form action=\"https://www.google.com/search\" method=\"get\">" +
-                   "<input name=\"q\" autofocus autocomplete=\"off\" placeholder=\"Search Google or type a URL\"></form>" +
+        var body = "<style>body{background:#000 url(" + Asset("background.jpg") + ") left top/cover fixed}</style><main class=\"start\"><form action=\"https://search.brave.com/search\" method=\"get\">" +
+                   "<input name=\"q\" autofocus autocomplete=\"off\" placeholder=\"Search Brave or type a URL\"></form>" +
                    "<div class=\"tiles\">" + tiles + "</div></main>" + Js;
         return Doc("New Tab", body);
     }
@@ -359,6 +359,17 @@ sealed class MainForm : Form
 
     BrowserTab? Active => strip.Active;
 
+    [System.Runtime.InteropServices.DllImport("dwmapi.dll")]
+    static extern int DwmSetWindowAttribute(IntPtr hwnd, int attr, ref int value, int size);
+
+    protected override void OnHandleCreated(EventArgs e)
+    {
+        base.OnHandleCreated(e);
+        int dark = 1, black = 0;
+        DwmSetWindowAttribute(Handle, 20, ref dark, sizeof(int));  // dark title bar
+        DwmSetWindowAttribute(Handle, 35, ref black, sizeof(int)); // black caption (Windows 11)
+    }
+
     public MainForm(string? arg)
     {
         startArg = arg;
@@ -382,7 +393,7 @@ sealed class MainForm : Form
             if (c == null) return;
             if (Active!.Loading) c.Stop(); else c.Reload();
         });
-        home = Glyph("", "Home", (_, _) => Navigate("https://www.google.com"));
+        home = Glyph("", "Home", (_, _) => Navigate("https://search.brave.com"));
         star = Glyph("", "Bookmark this tab (Ctrl+D)", (_, _) => ToggleBookmark());
         star.BackColor = Theme.Field;
         star.FlatAppearance.MouseOverBackColor = Theme.Hover;
@@ -593,7 +604,7 @@ sealed class MainForm : Form
         bool ip = System.Text.RegularExpressions.Regex.IsMatch(s, @"^\d{1,3}(\.\d{1,3}){3}(:\d+)?(/.*)?$");
         if (!s.Contains(' ') && (local || ip)) return "http://" + s;
         if (!s.Contains(' ') && s.Contains('.')) return "https://" + s;
-        return "https://www.google.com/search?q=" + Uri.EscapeDataString(s);
+        return "https://search.brave.com/search?q=" + Uri.EscapeDataString(s);
     }
 
     void Navigate(string input)
@@ -601,7 +612,7 @@ sealed class MainForm : Form
         var c = Active?.View.CoreWebView2;
         if (c == null) return;
         try { c.Navigate(ToUrl(input)); }
-        catch { c.Navigate("https://www.google.com/search?q=" + Uri.EscapeDataString(input)); }
+        catch { c.Navigate("https://search.brave.com/search?q=" + Uri.EscapeDataString(input)); }
         c.GetType();
         Active!.View.Focus();
     }
