@@ -105,7 +105,24 @@ sealed class TabStrip : Control
     public event Action<BrowserTab>? TabClosed;
     public event Action? NewTabRequested;
 
-    int hoverTab = -1;
+    int hoverTab = -1, hoverButton = -1;
+
+    Rectangle ButtonRect(int i) => new(Width - P(46) * (3 - i), 0, P(46), P(34));
+    int HitButton(Point p)
+    {
+        for (int i = 0; i < 3; i++) if (ButtonRect(i).Contains(p)) return i;
+        return -1;
+    }
+
+    // Let empty space and the top edge fall through to the form, so it can drag and resize.
+    protected override void WndProc(ref Message m)
+    {
+        base.WndProc(ref m);
+        if (m.Msg != 0x84) return; // WM_NCHITTEST
+        var p = PointToClient(new Point(unchecked((int)(long)m.LParam)));
+        bool topEdge = p.Y < P(5) && FindForm()?.WindowState != FormWindowState.Maximized;
+        if (topEdge || (HitTab(p) < 0 && !PlusRect.Contains(p) && HitButton(p) < 0)) m.Result = -1;
+    }
     bool hoverClose, hoverPlus;
 
     public TabStrip()
@@ -118,7 +135,7 @@ sealed class TabStrip : Control
     }
 
     int P(int v) => (int)Math.Round(v * DeviceDpi / 96.0);
-    int TabW => Tabs.Count == 0 ? 0 : Math.Clamp((Width - P(64)) / Tabs.Count - P(2), P(100), P(240));
+    int TabW => Tabs.Count == 0 ? 0 : Math.Clamp((Width - P(240)) / Tabs.Count - P(2), P(100), P(240));
     Rectangle TabRect(int i) => new Rectangle(P(8) + i * (TabW + P(2)), P(6), TabW, P(34));
     Rectangle CloseRect(int i) { var r = TabRect(i); return new Rectangle(r.Right - P(26), r.Top + P(8), P(18), P(18)); }
     Rectangle PlusRect => new Rectangle(P(8) + Tabs.Count * (TabW + P(2)) + P(4), P(8), P(28), P(28));
@@ -142,6 +159,8 @@ sealed class TabStrip : Control
     protected override void OnMouseMove(MouseEventArgs e)
     {
         base.OnMouseMove(e);
+        int button = HitButton(e.Location);
+        if (button != hoverButton) { hoverButton = button; Invalidate(); }
         int h = HitTab(e.Location);
         bool c = h >= 0 && CloseRect(h).Contains(e.Location);
         bool pl = PlusRect.Contains(e.Location);
@@ -155,13 +174,21 @@ sealed class TabStrip : Control
     protected override void OnMouseLeave(EventArgs e)
     {
         base.OnMouseLeave(e);
-        hoverTab = -1; hoverClose = false; hoverPlus = false;
+        hoverTab = -1; hoverButton = -1; hoverClose = false; hoverPlus = false;
         Invalidate();
     }
 
     protected override void OnMouseDown(MouseEventArgs e)
     {
         base.OnMouseDown(e);
+        int button = HitButton(e.Location);
+        if (button >= 0 && e.Button == MouseButtons.Left && FindForm() is { } f)
+        {
+            if (button == 0) f.WindowState = FormWindowState.Minimized;
+            else if (button == 1) f.WindowState = f.WindowState == FormWindowState.Maximized ? FormWindowState.Normal : FormWindowState.Maximized;
+            else f.Close();
+            return;
+        }
         int h = HitTab(e.Location);
         if (h >= 0)
         {
@@ -225,6 +252,19 @@ sealed class TabStrip : Control
         int c = P(8);
         g.DrawLine(pp, pr.Left + c, pr.Top + pr.Height / 2, pr.Right - c, pr.Top + pr.Height / 2);
         g.DrawLine(pp, pr.Left + pr.Width / 2, pr.Top + c, pr.Left + pr.Width / 2, pr.Bottom - c);
+        using var icons = new Font("Segoe MDL2 Assets", 7.5f);
+        bool max = FindForm()?.WindowState == FormWindowState.Maximized;
+        string[] glyphs = { "\uE921", max ? "\uE923" : "\uE922", "\uE8BB" };
+        for (int i = 0; i < 3; i++)
+        {
+            if (i == hoverButton)
+            {
+                using var hb = new SolidBrush(i == 2 ? Color.FromArgb(196, 43, 28) : Color.FromArgb(45, 45, 45));
+                g.FillRectangle(hb, ButtonRect(i));
+            }
+            TextRenderer.DrawText(g, glyphs[i], icons, ButtonRect(i), Theme.Text,
+                TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter);
+        }
     }
 }
 
@@ -520,12 +560,41 @@ sealed class MainForm : Form
     [System.Runtime.InteropServices.DllImport("dwmapi.dll")]
     static extern int DwmSetWindowAttribute(IntPtr hwnd, int attr, ref int value, int size);
 
+    [System.Runtime.InteropServices.DllImport("user32.dll")]
+    static extern bool IsZoomed(IntPtr hwnd);
+    [System.Runtime.InteropServices.DllImport("user32.dll")]
+    static extern int GetSystemMetricsForDpi(int index, uint dpi);
+    [System.Runtime.InteropServices.DllImport("user32.dll")]
+    static extern bool SetWindowPos(IntPtr hwnd, IntPtr after, int x, int y, int w, int h, uint flags);
+
+    // Removes the Windows title bar (tabs take its place) while keeping resize borders and snapping.
+    protected override void WndProc(ref Message m)
+    {
+        if (m.Msg == 0x83 && m.WParam != IntPtr.Zero && !full) // WM_NCCALCSIZE
+        {
+            int top = System.Runtime.InteropServices.Marshal.ReadInt32(m.LParam, 4);
+            base.WndProc(ref m);
+            if (IsZoomed(Handle))
+                top += GetSystemMetricsForDpi(33, (uint)DeviceDpi) + GetSystemMetricsForDpi(92, (uint)DeviceDpi);
+            System.Runtime.InteropServices.Marshal.WriteInt32(m.LParam, 4, top);
+            return;
+        }
+        base.WndProc(ref m);
+        if (m.Msg == 0x84 && m.Result == 1 && !full) // WM_NCHITTEST on the client area
+        {
+            var p = PointToClient(new Point(unchecked((int)(long)m.LParam)));
+            if (p.Y < Dpi(5) && !IsZoomed(Handle)) m.Result = 12; // top edge
+            else if (p.Y < strip.Height) m.Result = 2; // caption
+        }
+    }
+
     protected override void OnHandleCreated(EventArgs e)
     {
         base.OnHandleCreated(e);
         int dark = 1, black = 0;
         DwmSetWindowAttribute(Handle, 20, ref dark, sizeof(int));  // dark title bar
         DwmSetWindowAttribute(Handle, 35, ref black, sizeof(int)); // black caption (Windows 11)
+        SetWindowPos(Handle, IntPtr.Zero, 0, 0, 0, 0, 0x27); // apply the new frame
     }
 
     public MainForm(string? arg)
