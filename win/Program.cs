@@ -330,8 +330,114 @@ static class Pages
         return Doc(title, sb.ToString());
     }
 
-    public static string History(Store s) => List("History", s.History.Take(500), true);
+    public static readonly string Token = Guid.NewGuid().ToString("N");
+
+    public static string History(Store s)
+    {
+        var sb = new StringBuilder("<div class=\"list\"><h1>History</h1><p><button data-m=\"all\">Clear all history</button></p>");
+        foreach (var en in s.History.Take(500))
+            sb.Append("<div class=\"row\"><span class=\"when\">" + E(DateTimeOffset.FromUnixTimeSeconds(en.Time).ToLocalTime().ToString("g")) +
+                "</span><span style=\"flex:1;min-width:0\"><a href=\"" + E(en.Url) + "\">" + E(string.IsNullOrWhiteSpace(en.Title) ? en.Url : en.Title) +
+                "</a><div class=\"url\">" + E(en.Url) + "</div></span><button data-m=\"one\" data-u=\"" + E(en.Url) + "\">Remove</button></div>");
+        if (s.History.Count == 0) sb.Append("<p class=\"empty\">Nothing here yet.</p>");
+        sb.Append("</div><style>button{background:#000;color:#eee;border:1px solid #555;border-radius:6px;padding:4px 12px;cursor:pointer}</style>");
+        sb.Append("<script>onclick=e=>{const b=e.target.closest('button');if(!b)return;const all=b.dataset.m=='all';chrome.webview.postMessage(['" + Token +
+            "',b.dataset.m,b.dataset.u||'']);if(all)document.querySelectorAll('.row').forEach(r=>r.remove());else b.closest('.row').remove()}</script>");
+        return Doc("History", sb.ToString());
+    }
     public static string Bookmarks(Store s) => List("Bookmarks", s.Bookmarks, false);
+}
+
+sealed class Inspector : Form
+{
+    public static TextBox Output() => new()
+    {
+        Multiline = true, ReadOnly = true, Dock = DockStyle.Fill, ScrollBars = ScrollBars.Both, WordWrap = false,
+        BackColor = Color.Black, ForeColor = Theme.Text, BorderStyle = BorderStyle.None, Font = new Font("Consolas", 10f),
+        MaxLength = 0,
+    };
+
+    public Inspector(CoreWebView2 core)
+    {
+        Text = "Hydrogen Developer Tools";
+        Size = new Size(900, 560);
+        BackColor = Color.Black;
+        var tabs = new TabControl { Dock = DockStyle.Fill };
+        TextBox Page(string name)
+        {
+            var page = new TabPage(name) { BackColor = Color.Black };
+            var box = Output();
+            page.Controls.Add(box);
+            tabs.TabPages.Add(page);
+            return box;
+        }
+        var console = Page("Console");
+        var network = Page("Network");
+        var source = Page("Source");
+        var input = new TextBox
+        {
+            Dock = DockStyle.Bottom, BackColor = Color.FromArgb(18, 18, 18), ForeColor = Theme.Text,
+            Font = new Font("Consolas", 11f), PlaceholderText = "Run JavaScript on this page, then press Enter",
+        };
+        console.Parent!.Controls.Add(input);
+        Controls.Add(tabs);
+
+        void Log(TextBox box, string line) { if (!box.IsDisposed) box.AppendText(line + "\r\n"); }
+        static string Value(JsonElement r) =>
+            r.TryGetProperty("value", out var v) ? v.ToString()
+            : r.TryGetProperty("description", out var d) ? d.ToString() : r.GetProperty("type").ToString();
+        async Task<string> Eval(string js)
+        {
+            try
+            {
+                var json = await core.CallDevToolsProtocolMethodAsync("Runtime.evaluate",
+                    JsonSerializer.Serialize(new { expression = js, returnByValue = true, replMode = true }));
+                using var doc = JsonDocument.Parse(json);
+                return Value(doc.RootElement.GetProperty("result"));
+            }
+            catch (Exception ex) { return ex.Message; }
+        }
+
+        input.KeyDown += async (_, e) =>
+        {
+            if (e.KeyCode != Keys.Enter) return;
+            e.SuppressKeyPress = true;
+            var js = input.Text;
+            input.Clear();
+            Log(console, "> " + js);
+            Log(console, await Eval(js));
+        };
+
+        var logs = core.GetDevToolsProtocolEventReceiver("Runtime.consoleAPICalled");
+        void OnLog(object? o, CoreWebView2DevToolsProtocolEventReceivedEventArgs e)
+        {
+            using var doc = JsonDocument.Parse(e.ParameterObjectAsJson);
+            Log(console, string.Join(" ", doc.RootElement.GetProperty("args").EnumerateArray().Select(Value)));
+        }
+        void OnResponse(object? o, CoreWebView2WebResourceResponseReceivedEventArgs e) =>
+            Log(network, $"{e.Response.StatusCode}  {e.Request.Method}  {e.Request.Uri}");
+
+        logs.DevToolsProtocolEventReceived += OnLog;
+        core.WebResourceResponseReceived += OnResponse;
+        FormClosed += (_, _) =>
+        {
+            try
+            {
+                logs.DevToolsProtocolEventReceived -= OnLog;
+                core.WebResourceResponseReceived -= OnResponse;
+            }
+            catch { }
+        };
+        Shown += async (_, _) =>
+        {
+            try { await core.CallDevToolsProtocolMethodAsync("Runtime.enable", "{}"); } catch { }
+        };
+        tabs.SelectedIndexChanged += async (_, _) =>
+        {
+            if (tabs.SelectedIndex == 2)
+                source.Text = (await Eval("document.documentElement.outerHTML")).ReplaceLineEndings("\r\n");
+        };
+    }
 }
 
 sealed class MainForm : Form
@@ -393,7 +499,7 @@ sealed class MainForm : Form
             if (c == null) return;
             if (Active!.Loading) c.Stop(); else c.Reload();
         });
-        home = Glyph("", "Home", (_, _) => Navigate("https://search.brave.com"));
+        home = Glyph("", "Home", (_, _) => Active?.View.CoreWebView2?.NavigateToString(Pages.Start(store)));
         star = Glyph("", "Bookmark this tab (Ctrl+D)", (_, _) => ToggleBookmark());
         star.BackColor = Theme.Field;
         star.FlatAppearance.MouseOverBackColor = Theme.Hover;
@@ -518,10 +624,10 @@ sealed class MainForm : Form
         m.Items.Add(new ToolStripSeparator());
         Item("History", "Ctrl+H", () => _ = OpenInNewTab(Pages.History(store)));
         Item("Bookmarks", "", () => _ = OpenInNewTab(Pages.Bookmarks(store)));
-        Item("Downloads", "", () => Active?.View.CoreWebView2?.OpenDefaultDownloadDialog());
+        Item("Downloads", "Ctrl+J", ShowDownloads);
         m.Items.Add(new ToolStripSeparator());
-        Item("Print...", "Ctrl+P", () => Active?.View.CoreWebView2?.ShowPrintUI(CoreWebView2PrintDialogKind.Browser));
-        Item("Developer tools", "F12", () => Active?.View.CoreWebView2?.OpenDevToolsWindow());
+        Item("Print...", "Ctrl+P", Print);
+        Item("Developer tools", "F12", OpenInspector);
         Item("Full screen", "F11", () => SetFullscreen(!full));
         m.Items.Add(new ToolStripSeparator());
         var priv = new ToolStripMenuItem("Privacy and security") { ForeColor = Theme.Text };
@@ -683,8 +789,7 @@ sealed class MainForm : Form
         }
         var core = t.View.CoreWebView2;
         var s = core.Settings;
-        s.AreDevToolsEnabled = true;
-        s.IsPasswordAutosaveEnabled = true;
+                s.IsPasswordAutosaveEnabled = true;
         s.IsGeneralAutofillEnabled = true;
         s.IsStatusBarEnabled = true;
         s.IsZoomControlEnabled = true;
@@ -705,6 +810,26 @@ sealed class MainForm : Form
             UpdateNav();
         };
         ApplyPrivacy(core);
+        s.AreDevToolsEnabled = false; // replaces Edge DevTools with Hydrogen's own
+        core.WebMessageReceived += (_, e) =>
+        {
+            try
+            {
+                var m = JsonSerializer.Deserialize<string[]>(e.WebMessageAsJson);
+                if (m == null || m.Length != 3 || m[0] != Pages.Token) return;
+                if (m[1] == "all") store.History.Clear();
+                else store.History.RemoveAll(h => h.Url == m[2]);
+                store.Save();
+            }
+            catch (JsonException) { }
+        };
+        core.DownloadStarting += (_, e) =>
+        {
+            e.Handled = true; // no Edge download popup
+            downloads.Insert(0, e.DownloadOperation);
+            ShowDownloads();
+        };
+        core.ContextMenuRequested += (_, e) => ShowContextMenu(t, e);
         string upgraded = "";
         var upgradedAt = DateTime.MinValue;
         core.NavigationStarting += (_, e) =>
@@ -812,6 +937,9 @@ sealed class MainForm : Form
         if (ctrl && k == Keys.T) { AddTab(null); addr.Focus(); return true; }
         if (ctrl && k == Keys.W) { if (Active != null) CloseTab(Active); return true; }
         if ((ctrl && k == Keys.L) || k == Keys.F6) { addr.Focus(); addr.SelectAll(); return true; }
+        if (k == Keys.F12 || (ctrl && shift && k == Keys.I)) { OpenInspector(); return true; }
+        if (ctrl && k == Keys.J) { ShowDownloads(); return true; }
+        if (ctrl && k == Keys.P) { Print(); return true; }
         if (ctrl && k == Keys.D) { ToggleBookmark(); return true; }
         if (ctrl && k == Keys.H) { _ = OpenInNewTab(Pages.History(store)); return true; }
         if (ctrl && k == Keys.Tab) { CycleTab(shift ? -1 : 1); return true; }
@@ -824,6 +952,62 @@ sealed class MainForm : Form
         var k = keyData & Keys.KeyCode;
         if (HandleHotkey(k, (keyData & Keys.Control) != 0, (keyData & Keys.Shift) != 0)) return true;
         return base.ProcessCmdKey(ref msg, keyData);
+    }
+
+    readonly List<CoreWebView2DownloadOperation> downloads = new();
+    Form? downloadsWindow;
+
+    void Print() => Active?.View.CoreWebView2?.ShowPrintUI(CoreWebView2PrintDialogKind.System);
+
+    void OpenInspector()
+    {
+        if (Active?.View.CoreWebView2 is { } c) new Inspector(c).Show(this);
+    }
+
+    void ShowDownloads()
+    {
+        if (downloadsWindow is { IsDisposed: false }) { downloadsWindow.Activate(); return; }
+        var f = new Form { Text = "Downloads - Hydrogen", Size = new Size(Dpi(640), Dpi(360)), BackColor = Color.Black };
+        var box = Inspector.Output();
+        var timer = new System.Windows.Forms.Timer { Interval = 700, Enabled = true };
+        void Refresh()
+        {
+            var text = downloads.Count == 0 ? "No downloads this session." : string.Join("\r\n\r\n", downloads.Select(d =>
+            {
+                try { return $"{System.IO.Path.GetFileName(d.ResultFilePath)}  -  {d.State}  {d.BytesReceived / 1048576.0:0.0} MB\r\n{d.ResultFilePath}"; }
+                catch { return "(tab closed)"; }
+            }));
+            if (box.Text != text) box.Text = text;
+        }
+        timer.Tick += (_, _) => Refresh();
+        f.FormClosed += (_, _) => timer.Dispose();
+        f.Controls.Add(box);
+        Refresh();
+        downloadsWindow = f;
+        f.Show(this);
+    }
+
+    void ShowContextMenu(BrowserTab t, CoreWebView2ContextMenuRequestedEventArgs e)
+    {
+        var keep = new[] { "back", "forward", "reload", "openLinkInNewWindow", "copyLinkLocation", "saveLinkAs",
+            "copyImage", "saveImageAs", "undo", "redo", "cut", "copy", "paste", "selectAll", "saveAs" };
+        var deferral = e.GetDeferral();
+        e.Handled = true;
+        var m = new ContextMenuStrip
+        {
+            Renderer = new ToolStripProfessionalRenderer(new DarkColors()), BackColor = Color.Black, ShowImageMargin = false,
+        };
+        foreach (var item in e.MenuItems.Where(i => keep.Contains(i.Name)))
+        {
+            var id = item.CommandId;
+            var it = new ToolStripMenuItem(item.Label) { ForeColor = Theme.Text, Enabled = item.IsEnabled };
+            it.Click += (_, _) => e.SelectedCommandId = id;
+            m.Items.Add(it);
+        }
+        m.Items.Add(new ToolStripSeparator());
+        m.Items.Add(new ToolStripMenuItem("Developer tools", null, (_, _) => OpenInspector()) { ForeColor = Theme.Text });
+        m.Closed += (_, _) => BeginInvoke(new Action(deferral.Complete));
+        m.Show(t.View, e.Location);
     }
 
     void ToggleBookmark()
