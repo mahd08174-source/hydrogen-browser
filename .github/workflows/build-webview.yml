@@ -1,0 +1,23 @@
+name: build-chromium-webview
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'win/**'
+      - '.github/workflows/build-webview.yml'
+  workflow_dispatch:
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '8.0.x'
+      - name: Publish single-file exe
+        run: dotnet publish win/Hydrogen.csproj -c Release -r win-x64 --self-contained true -o out
+      - uses: actions/upload-artifact@v4
+        with:
+          name: hydrogen-windows-x64
+          path: out/Hydrogen.exe
+          if-no-files-found: error
