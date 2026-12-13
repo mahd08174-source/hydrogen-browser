@@ -94,7 +94,65 @@ sealed class BrowserTab
     public string Url = "";
     public Image? Icon;
     public bool Loading;
+    public float Grow, Glow;
     public Task Ready = Task.CompletedTask;
+}
+
+static class Ui
+{
+    static readonly FontFamily Icons = new("Segoe MDL2 Assets");
+    public static bool Animate => SystemInformation.UIEffectsEnabled;
+
+    public static bool Step(ref float v, float target)
+    {
+        if (v == target) return false;
+        v = Animate && Math.Abs(target - v) > 0.02f ? v + (target - v) * 0.24f : target;
+        return true;
+    }
+
+    public static Color Mix(Color a, Color b, float t) => Color.FromArgb(
+        (int)(a.R + (b.R - a.R) * t), (int)(a.G + (b.G - a.G) * t), (int)(a.B + (b.B - a.B) * t));
+
+    // Centers the drawn shape itself, not the font's line box.
+    public static void Glyph(Graphics g, string glyph, RectangleF r, Color color, float em)
+    {
+        using var path = new GraphicsPath();
+        path.AddString(glyph, Icons, 0, em, PointF.Empty, StringFormat.GenericTypographic);
+        var b = path.GetBounds();
+        using var m = new Matrix();
+        m.Translate(r.X + (r.Width - b.Width) / 2 - b.X, r.Y + (r.Height - b.Height) / 2 - b.Y);
+        path.Transform(m);
+        g.SmoothingMode = SmoothingMode.AntiAlias;
+        g.PixelOffsetMode = PixelOffsetMode.HighQuality;
+        using var br = new SolidBrush(color);
+        g.FillPath(br, path);
+    }
+}
+
+sealed class Pill : Panel
+{
+    float focus, target;
+    readonly System.Windows.Forms.Timer timer = new() { Interval = 15 };
+
+    public Pill()
+    {
+        DoubleBuffered = true;
+        ResizeRedraw = true;
+        timer.Tick += (_, _) => { if (Ui.Step(ref focus, target)) Invalidate(); else timer.Stop(); };
+    }
+
+    public void SetFocus(bool on) { target = on ? 1 : 0; timer.Start(); }
+
+    protected override void OnPaint(PaintEventArgs e)
+    {
+        var g = e.Graphics;
+        g.Clear(Color.Black);
+        g.SmoothingMode = SmoothingMode.AntiAlias;
+        g.PixelOffsetMode = PixelOffsetMode.HighQuality;
+        using var path = MainForm.Round(new Rectangle(1, 1, Width - 3, Height - 3), Height - 3);
+        using var pen = new Pen(Ui.Mix(Color.FromArgb(52, 52, 52), Color.FromArgb(170, 170, 170), focus), 1.2f);
+        g.DrawPath(pen, path);
+    }
 }
 
 sealed class TabStrip : Control
@@ -106,8 +164,54 @@ sealed class TabStrip : Control
     public event Action? NewTabRequested;
 
     int hoverTab = -1, hoverButton = -1;
+    bool hoverClose, hoverPlus;
+    float plusGlow, spin;
+    readonly float[] buttonGlow = new float[3];
+    readonly Image logo;
+    readonly System.Windows.Forms.Timer timer = new() { Interval = 15, Enabled = true };
 
-    Rectangle ButtonRect(int i) => new(Width - P(46) * (3 - i), 0, P(46), P(34));
+    public TabStrip()
+    {
+        SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer |
+                 ControlStyles.UserPaint | ControlStyles.ResizeRedraw, true);
+        BackColor = Theme.Strip;
+        Dock = DockStyle.Top;
+        Font = new Font("Segoe UI", 9.5f);
+        using (var s = Pages.Res("logo.png")) logo = new Bitmap(Image.FromStream(s), 64, 64);
+        timer.Tick += (_, _) => Animate();
+    }
+
+    void Animate()
+    {
+        bool dirty = Ui.Step(ref plusGlow, hoverPlus ? 1 : 0);
+        for (int i = 0; i < 3; i++) dirty |= Ui.Step(ref buttonGlow[i], hoverButton == i ? 1 : 0);
+        for (int i = 0; i < Tabs.Count; i++)
+        {
+            var t = Tabs[i];
+            dirty |= Ui.Step(ref t.Grow, 1) | Ui.Step(ref t.Glow, t == Active ? 1 : i == hoverTab ? 0.5f : 0);
+            if (t.Loading) { spin = (spin + 9) % 360; dirty = true; }
+        }
+        if (dirty) Invalidate();
+    }
+
+    int P(int v) => (int)Math.Round(v * DeviceDpi / 96.0);
+    int TabW => Tabs.Count == 0 ? 0 : Math.Clamp((Width - P(240)) / Tabs.Count - P(4), P(60), P(240));
+    int Left(int index)
+    {
+        int x = P(8);
+        for (int j = 0; j < index; j++) x += (int)(TabW * Tabs[j].Grow) + P(4);
+        return x;
+    }
+    Rectangle TabRect(int i) => new(Left(i), P(7), (int)(TabW * Tabs[i].Grow), P(32));
+    Rectangle CloseRect(int i) { var r = TabRect(i); return new(r.Right - P(28), r.Top + (r.Height - P(20)) / 2, P(20), P(20)); }
+    Rectangle PlusRect => new(Left(Tabs.Count) + P(2), P(9), P(28), P(28));
+    Rectangle ButtonRect(int i) => new(Width - P(46) * (3 - i), 0, P(46), P(44));
+
+    int HitTab(Point p)
+    {
+        for (int i = 0; i < Tabs.Count; i++) if (TabRect(i).Contains(p)) return i;
+        return -1;
+    }
     int HitButton(Point p)
     {
         for (int i = 0; i < 3; i++) if (ButtonRect(i).Contains(p)) return i;
@@ -123,66 +227,30 @@ sealed class TabStrip : Control
         bool topEdge = p.Y < P(5) && FindForm()?.WindowState != FormWindowState.Maximized;
         if (topEdge || (HitTab(p) < 0 && !PlusRect.Contains(p) && HitButton(p) < 0)) m.Result = -1;
     }
-    bool hoverClose, hoverPlus;
-
-    public TabStrip()
-    {
-        SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer |
-                 ControlStyles.UserPaint | ControlStyles.ResizeRedraw, true);
-        BackColor = Theme.Strip;
-        Dock = DockStyle.Top;
-        Font = new Font("Segoe UI", 10f);
-    }
-
-    int P(int v) => (int)Math.Round(v * DeviceDpi / 96.0);
-    int TabW => Tabs.Count == 0 ? 0 : Math.Clamp((Width - P(240)) / Tabs.Count - P(2), P(100), P(240));
-    Rectangle TabRect(int i) => new Rectangle(P(8) + i * (TabW + P(2)), P(6), TabW, P(34));
-    Rectangle CloseRect(int i) { var r = TabRect(i); return new Rectangle(r.Right - P(26), r.Top + P(8), P(18), P(18)); }
-    Rectangle PlusRect => new Rectangle(P(8) + Tabs.Count * (TabW + P(2)) + P(4), P(8), P(28), P(28));
-
-    int HitTab(Point p)
-    {
-        for (int i = 0; i < Tabs.Count; i++) if (TabRect(i).Contains(p)) return i;
-        return -1;
-    }
-
-    static GraphicsPath TopRound(Rectangle r, int d)
-    {
-        var p = new GraphicsPath();
-        p.AddArc(r.Left, r.Top, d, d, 180, 90);
-        p.AddArc(r.Right - d, r.Top, d, d, 270, 90);
-        p.AddLine(r.Right, r.Bottom, r.Left, r.Bottom);
-        p.CloseFigure();
-        return p;
-    }
 
     protected override void OnMouseMove(MouseEventArgs e)
     {
         base.OnMouseMove(e);
-        int button = HitButton(e.Location);
-        if (button != hoverButton) { hoverButton = button; Invalidate(); }
-        int h = HitTab(e.Location);
-        bool c = h >= 0 && CloseRect(h).Contains(e.Location);
-        bool pl = PlusRect.Contains(e.Location);
-        if (h != hoverTab || c != hoverClose || pl != hoverPlus)
-        {
-            hoverTab = h; hoverClose = c; hoverPlus = pl;
-            Invalidate();
-        }
+        hoverButton = HitButton(e.Location);
+        hoverTab = HitTab(e.Location);
+        hoverClose = hoverTab >= 0 && CloseRect(hoverTab).Contains(e.Location);
+        hoverPlus = PlusRect.Contains(e.Location);
+        Invalidate();
     }
 
     protected override void OnMouseLeave(EventArgs e)
     {
         base.OnMouseLeave(e);
-        hoverTab = -1; hoverButton = -1; hoverClose = false; hoverPlus = false;
-        Invalidate();
+        hoverTab = hoverButton = -1;
+        hoverClose = hoverPlus = false;
     }
 
     protected override void OnMouseDown(MouseEventArgs e)
     {
         base.OnMouseDown(e);
+        bool left = e.Button == MouseButtons.Left;
         int button = HitButton(e.Location);
-        if (button >= 0 && e.Button == MouseButtons.Left && FindForm() is { } f)
+        if (button >= 0 && left && FindForm() is { } f)
         {
             if (button == 0) f.WindowState = FormWindowState.Minimized;
             else if (button == 1) f.WindowState = f.WindowState == FormWindowState.Maximized ? FormWindowState.Normal : FormWindowState.Maximized;
@@ -193,77 +261,56 @@ sealed class TabStrip : Control
         if (h >= 0)
         {
             var t = Tabs[h];
-            if (e.Button == MouseButtons.Middle || (e.Button == MouseButtons.Left && CloseRect(h).Contains(e.Location)))
-                TabClosed?.Invoke(t);
-            else if (e.Button == MouseButtons.Left)
-                TabSelected?.Invoke(t);
+            if (e.Button == MouseButtons.Middle || (left && CloseRect(h).Contains(e.Location))) TabClosed?.Invoke(t);
+            else if (left) TabSelected?.Invoke(t);
         }
-        else if (e.Button == MouseButtons.Left && PlusRect.Contains(e.Location))
-        {
-            NewTabRequested?.Invoke();
-        }
+        else if (left && PlusRect.Contains(e.Location)) NewTabRequested?.Invoke();
     }
 
     protected override void OnPaint(PaintEventArgs e)
     {
         var g = e.Graphics;
         g.SmoothingMode = SmoothingMode.AntiAlias;
+        g.InterpolationMode = InterpolationMode.HighQualityBicubic;
         g.Clear(BackColor);
+        float em = P(10);
         for (int i = 0; i < Tabs.Count; i++)
         {
             var t = Tabs[i];
             var r = TabRect(i);
-            bool act = t == Active;
-            if (act || i == hoverTab)
+            if (r.Width < P(40)) continue;
+            var fill = Ui.Mix(Color.Black, Color.FromArgb(32, 32, 32), t.Glow);
+            using (var path = MainForm.Round(r, P(18)))
+            using (var br = new SolidBrush(fill)) g.FillPath(br, path);
+            var ir = new Rectangle(r.Left + P(12), r.Top + (r.Height - P(16)) / 2, P(16), P(16));
+            if (t.Loading)
             {
-                using var path = TopRound(r, P(10));
-                using var br = new SolidBrush(act ? Color.FromArgb(34, 34, 34) : Color.FromArgb(18, 18, 18));
-                g.FillPath(br, path);
+                using var pen = new Pen(Theme.Text, P(2)) { StartCap = LineCap.Round, EndCap = LineCap.Round };
+                g.DrawArc(pen, ir, spin, 260);
             }
-            var ir = new Rectangle(r.Left + P(10), r.Top + P(9), P(16), P(16));
-            if (t.Icon != null) g.DrawImage(t.Icon, ir);
-            else
-            {
-                using var pen = new Pen(Theme.Muted, 1.3f);
-                g.DrawEllipse(pen, ir);
-                g.DrawLine(pen, ir.Left, ir.Top + ir.Height / 2, ir.Right, ir.Top + ir.Height / 2);
-            }
-            var tr = new Rectangle(r.Left + P(32), r.Top, Math.Max(10, r.Width - P(32) - P(30)), r.Height);
-            TextRenderer.DrawText(g, t.Title, Font, tr, act ? Theme.Text : Theme.Muted,
-                TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix | TextFormatFlags.Left);
+            else g.DrawImage(t.Icon ?? logo, ir);
+            var tr = new Rectangle(r.Left + P(36), r.Top, Math.Max(1, r.Width - P(68)), r.Height);
+            TextRenderer.DrawText(g, t.Title, Font, tr, t == Active ? Theme.Text : Theme.Muted,
+                TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
             var cr = CloseRect(i);
             if (hoverTab == i && hoverClose)
             {
                 using var hb = new SolidBrush(Theme.Hover);
                 g.FillEllipse(hb, cr);
             }
-            using var xp = new Pen(act || hoverTab == i ? Theme.Text : Theme.Muted, 1.5f);
-            int m = P(5);
-            g.DrawLine(xp, cr.Left + m, cr.Top + m, cr.Right - m, cr.Bottom - m);
-            g.DrawLine(xp, cr.Left + m, cr.Bottom - m, cr.Right - m, cr.Top + m);
+            Ui.Glyph(g, "\uE8BB", cr, t == Active || hoverTab == i ? Theme.Text : Theme.Muted, P(8));
         }
         var pr = PlusRect;
-        if (hoverPlus)
-        {
-            using var hb = new SolidBrush(Theme.Hover);
-            g.FillEllipse(hb, pr);
-        }
-        using var pp = new Pen(Theme.Text, 1.6f);
-        int c = P(8);
-        g.DrawLine(pp, pr.Left + c, pr.Top + pr.Height / 2, pr.Right - c, pr.Top + pr.Height / 2);
-        g.DrawLine(pp, pr.Left + pr.Width / 2, pr.Top + c, pr.Left + pr.Width / 2, pr.Bottom - c);
-        using var icons = new Font("Segoe MDL2 Assets", 7.5f);
+        using (var pb = new SolidBrush(Ui.Mix(Color.Black, Theme.Hover, plusGlow))) g.FillEllipse(pb, pr);
+        Ui.Glyph(g, "\uE710", pr, Theme.Text, P(12));
         bool max = FindForm()?.WindowState == FormWindowState.Maximized;
         string[] glyphs = { "\uE921", max ? "\uE923" : "\uE922", "\uE8BB" };
         for (int i = 0; i < 3; i++)
         {
-            if (i == hoverButton)
-            {
-                using var hb = new SolidBrush(i == 2 ? Color.FromArgb(196, 43, 28) : Color.FromArgb(45, 45, 45));
-                g.FillRectangle(hb, ButtonRect(i));
-            }
-            TextRenderer.DrawText(g, glyphs[i], icons, ButtonRect(i), Theme.Text,
-                TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter);
+            using var hb = new SolidBrush(Ui.Mix(Color.Black, i == 2 ? Color.FromArgb(196, 43, 28) : Color.FromArgb(45, 45, 45), buttonGlow[i]));
+            g.SmoothingMode = SmoothingMode.None;
+            g.FillRectangle(hb, ButtonRect(i));
+            Ui.Glyph(g, glyphs[i], ButtonRect(i), Theme.Text, em);
         }
     }
 }
@@ -289,22 +336,29 @@ sealed class DarkColors : ProfessionalColorTable
 
 sealed class RoundButton : Button
 {
-    bool hover;
-    protected override void OnMouseEnter(EventArgs e) { hover = true; base.OnMouseEnter(e); Invalidate(); }
-    protected override void OnMouseLeave(EventArgs e) { hover = false; base.OnMouseLeave(e); Invalidate(); }
+    float glow;
+    bool hover, down;
+    readonly System.Windows.Forms.Timer timer = new() { Interval = 15 };
+
+    public RoundButton() => timer.Tick += (_, _) => { if (Ui.Step(ref glow, hover ? 1 : 0)) Invalidate(); else timer.Stop(); };
+    protected override void OnMouseEnter(EventArgs e) { hover = true; timer.Start(); base.OnMouseEnter(e); }
+    protected override void OnMouseLeave(EventArgs e) { hover = down = false; timer.Start(); base.OnMouseLeave(e); }
+    protected override void OnMouseDown(MouseEventArgs e) { down = true; base.OnMouseDown(e); Invalidate(); }
+    protected override void OnMouseUp(MouseEventArgs e) { down = false; base.OnMouseUp(e); Invalidate(); }
 
     protected override void OnPaint(PaintEventArgs e)
     {
         var g = e.Graphics;
         g.Clear(BackColor);
         g.SmoothingMode = SmoothingMode.AntiAlias;
-        if (hover && Enabled)
+        if (Enabled && glow > 0)
         {
-            using var br = new SolidBrush(Theme.Hover);
+            using var br = new SolidBrush(Ui.Mix(BackColor, Theme.Hover, glow));
             g.FillEllipse(br, 0, 0, Width - 1, Height - 1);
         }
-        TextRenderer.DrawText(g, Text, Font, ClientRectangle, Enabled ? ForeColor : Color.FromArgb(115, 115, 115),
-            TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter);
+        float em = (down ? 13.5f : 15f) * DeviceDpi / 96f;
+        Ui.Glyph(g, Text, new RectangleF(0, 0, Width - 1, Height - 1),
+            Enabled ? ForeColor : Color.FromArgb(105, 105, 105), em);
     }
 }
 
@@ -331,6 +385,13 @@ sealed class DarkRenderer : ToolStripProfessionalRenderer
     {
         using var path = MainForm.Round(new Rectangle(0, 0, m.Width, m.Height), 16);
         m.Region = new Region(path);
+        if (!Ui.Animate) return;
+        m.Opacity = 0;
+        var timer = new System.Windows.Forms.Timer { Interval = 15, Enabled = true };
+        timer.Tick += (_, _) =>
+        {
+            if (m.IsDisposed || (m.Opacity = Math.Min(1, m.Opacity + 0.18)) >= 1) timer.Dispose();
+        };
     };
 }
 
@@ -340,11 +401,19 @@ static class Pages
         *{box-sizing:border-box}
         body{margin:0;background:#000;color:#e8eaed;font:16px 'Segoe UI',system-ui,sans-serif}
         a{color:#8ab4f8;text-decoration:none}a:hover{text-decoration:underline}
+        .brand{position:fixed;top:30px;left:40px;display:flex;align-items:center;gap:12px;font-size:30px;animation:in .5s ease both}
+        .brand img{width:56px;height:56px}
+        @keyframes in{from{opacity:0;transform:translateY(10px)}}
+        .start{animation:in .45s .08s ease both}
+        input,.tile,button{transition:border-color .2s,background .2s,box-shadow .2s,transform .2s}
+        input:focus{box-shadow:0 0 0 4px #ffffff14}
+        .tile:hover{transform:translateY(-3px)}
+        @media(prefers-reduced-motion:reduce){*{animation:none!important;transition:none!important}}
         .start{max-width:640px;margin:32vh auto 0;padding:0 20px;text-align:center}
         .logo{width:150px;margin:0 0 24px;mix-blend-mode:screen}
         h1{font-weight:500;font-size:44px;margin:0 0 28px;letter-spacing:.5px}
         input{width:100%;height:50px;border-radius:25px;border:1px solid #5f6368;background:#000;color:#e8eaed;padding:0 22px;font-size:17px;outline:none}
-        input:focus{border-color:#8ab4f8}
+        input:focus{border-color:#aaa}
         .tiles{display:grid;grid-template-columns:repeat(4,1fr);gap:14px;margin-top:38px}
         .tile{display:flex;flex-direction:column;align-items:center;gap:8px;padding:14px 6px;border-radius:12px;color:#e8eaed;font-size:13px}
         .tile:hover{background:#161616;text-decoration:none}
@@ -370,7 +439,7 @@ static class Pages
     {
         using var m = new MemoryStream();
         using (var s = Res(name)) s.CopyTo(m);
-        return "data:image/jpeg;base64," + Convert.ToBase64String(m.ToArray());
+        return (name.EndsWith(".png") ? "data:image/png;base64," : "data:image/jpeg;base64,") + Convert.ToBase64String(m.ToArray());
     }
 
     static string E(string s) => WebUtility.HtmlEncode(s);
@@ -395,7 +464,7 @@ static class Pages
             tiles.Append("<a class=\"tile\" href=\"" + E(url) + "\"><span class=\"dot\">" + E(Letter(name, url)) +
                          "</span><span>" + E(label) + "</span></a>");
         }
-        var body = "<style>body{background:#000 url(" + Asset("background.jpg") + ") left top/cover fixed}</style><main class=\"start\"><form action=\"https://search.brave.com/search\" method=\"get\">" +
+        var body = "<style>body{background:#000 url(" + Asset("background.jpg") + ") center/cover fixed}</style><div class=\"brand\"><img src=\"" + Asset("logo.png") + "\">hydrogen</div><main class=\"start\"><form action=\"https://search.brave.com/search\" method=\"get\">" +
                    "<input name=\"q\" autofocus autocomplete=\"off\" placeholder=\"Search Brave or type a URL\"></form>" +
                    "<div class=\"tiles\">" + tiles + "</div></main>" + Js;
         return Doc("New Tab", body);
@@ -541,7 +610,7 @@ sealed class MainForm : Form
     readonly TabStrip strip = new();
     readonly Panel content = new() { Dock = DockStyle.Fill, BackColor = Theme.Strip };
     readonly Panel bar = new() { Dock = DockStyle.Top, BackColor = Theme.Bar };
-    readonly Panel omni = new() { BackColor = Theme.Field };
+    readonly Pill omni = new() { BackColor = Color.Black };
     readonly TextBox addr = new()
     {
         BorderStyle = BorderStyle.None,
@@ -601,7 +670,7 @@ sealed class MainForm : Form
     {
         startArg = arg;
         Text = "Hydrogen";
-        using (var s = Pages.Res("logo.jpg"))
+        using (var s = Pages.Res("logo.png"))
         using (var img = Image.FromStream(s))
         using (var bmp = new Bitmap(img, 64, 64))
             Icon = System.Drawing.Icon.FromHandle(bmp.GetHicon());
@@ -642,7 +711,8 @@ sealed class MainForm : Form
             if (e.KeyCode == Keys.Enter) { e.SuppressKeyPress = true; Navigate(addr.Text); }
             else if (e.KeyCode == Keys.Escape) { addr.Text = Active?.Url ?? ""; }
         };
-        addr.GotFocus += (_, _) => BeginInvoke(new Action(addr.SelectAll));
+        addr.GotFocus += (_, _) => { omni.SetFocus(true); BeginInvoke(new Action(addr.SelectAll)); };
+        addr.LostFocus += (_, _) => omni.SetFocus(false);
 
         strip.TabSelected += Activate;
         strip.TabClosed += CloseTab;
@@ -651,13 +721,6 @@ sealed class MainForm : Form
         bar.Resize += (_, _) => LayoutBar();
         Shown += async (_, _) => { ApplyDpi(); await StartAsync(); };
         FormClosing += (_, _) => { if (store.ClearOnExit) store.History.Clear(); store.Save(); };
-        omni.Paint += (_, e) =>
-        {
-            e.Graphics.SmoothingMode = SmoothingMode.AntiAlias;
-            using var path = Round(new Rectangle(0, 0, omni.Width - 1, omni.Height - 1), omni.Height - 1);
-            using var pen = new Pen(Color.FromArgb(70, 70, 70));
-            e.Graphics.DrawPath(pen, path);
-        };
     }
 
     int Dpi(int v) => (int)Math.Round(v * DeviceDpi / 96.0);
@@ -696,11 +759,10 @@ sealed class MainForm : Form
         int right = bar.ClientSize.Width - Dpi(52);
         int h = Dpi(34);
         omni.SetBounds(x + Dpi(6), Dpi(6), Math.Max(Dpi(120), right - x - Dpi(6)), h);
-        star.Location = new Point(omni.Width - star.Width - Dpi(8), (omni.Height - star.Height) / 2);
+        star.Location = new Point(omni.Width - star.Width - (h - star.Width) / 2, (omni.Height - star.Height) / 2);
         addr.Width = Math.Max(40, omni.Width - star.Width - Dpi(30));
         addr.Location = new Point(Dpi(16), (omni.Height - addr.Height) / 2);
-        using var path = Round(new Rectangle(0, 0, omni.Width, omni.Height), omni.Height);
-        omni.Region = new Region(path);
+        omni.Invalidate();
     }
 
     Button Glyph(string glyph, string tip, EventHandler click)
