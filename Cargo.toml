@@ -1,0 +1,36 @@
+[package]
+name = "hydrogen-browser"
+version = "0.1.0"
+edition = "2021"
+description = "Hydrogen — 100% Pure-Rust, zero-Chromium high-performance web browser for Windows PC"
+license = "MIT"
+
+[dependencies]
+eframe = { version = "0.31", features = ["wgpu"] }
+egui = "0.31"
+reqwest = { version = "0.12", default-features = false, features = [
+    "rustls-tls",
+    "gzip",
+    "brotli",
+    "deflate",
+] }
+tokio = { version = "1", features = ["rt-multi-thread"] }
+scraper = "0.22"
+url = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+mimalloc = "0.1"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.59", features = [
+    "Win32_Foundation",
+    "Win32_System_Threading",
+] }
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = "symbols"
+overflow-checks = false

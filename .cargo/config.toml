@@ -1,0 +1,4 @@
+# Portable static CRT linking so hydrogen-browser.exe runs on any 64-bit Windows 10/11 PC
+# without requiring the Visual C++ Redistributable.
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]
