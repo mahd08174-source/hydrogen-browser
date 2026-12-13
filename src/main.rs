@@ -3,6 +3,7 @@
 mod engine;
 mod net;
 mod perf;
+mod skin;
 mod storage;
 
 use std::sync::mpsc::{self, Receiver};
@@ -217,126 +218,7 @@ impl eframe::App for HydrogenApp {
         let mut close_idx: Option<usize> = None;
         let mut open_new_tab = false;
 
-        // Top Chrome (Tab Strip + Address Bar + Quick Tools)
-        egui::TopBottomPanel::top("chrome")
-            .frame(
-                egui::Frame::new()
-                    .fill(Color32::from_rgb(11, 14, 21))
-                    .inner_margin(egui::Margin::symmetric(12, 8)),
-            )
-            .show(ctx, |ui| {
-                ui.horizontal(|ui| {
-                    for (idx, tab) in self.tabs.iter().enumerate() {
-                        let is_active = idx == self.active_tab;
-                        let label = truncate(&tab.title, 22);
-                        let btn = egui::Button::new(RichText::new(label).size(12.5).color(
-                            if is_active {
-                                Color32::WHITE
-                            } else {
-                                Color32::from_rgb(148, 163, 184)
-                            },
-                        ))
-                        .corner_radius(6.0)
-                        .fill(if is_active {
-                            Color32::from_rgb(26, 33, 48)
-                        } else {
-                            Color32::TRANSPARENT
-                        });
-
-                        if ui.add(btn).clicked() {
-                            switch_to = Some(idx);
-                        }
-                        if ui
-                            .small_button(
-                                RichText::new("×").color(Color32::from_rgb(100, 116, 139)),
-                            )
-                            .clicked()
-                        {
-                            close_idx = Some(idx);
-                        }
-                    }
-                    if ui.button("+").clicked() {
-                        open_new_tab = true;
-                    }
-                });
-
-                ui.add_space(5.0);
-
-                ui.horizontal(|ui| {
-                    let can_back = self.tabs[self.active_tab].history_idx > 0;
-                    let can_fwd = self.tabs[self.active_tab].history_idx + 1
-                        < self.tabs[self.active_tab].history.len();
-
-                    if ui.add_enabled(can_back, egui::Button::new("<-")).clicked() {
-                        let tab = &mut self.tabs[self.active_tab];
-                        tab.history_idx -= 1;
-                        nav_target = Some((tab.history[tab.history_idx].clone(), false));
-                    }
-                    if ui.add_enabled(can_fwd, egui::Button::new("->")).clicked() {
-                        let tab = &mut self.tabs[self.active_tab];
-                        tab.history_idx += 1;
-                        nav_target = Some((tab.history[tab.history_idx].clone(), false));
-                    }
-                    if ui.button("Reload").clicked() {
-                        nav_target = Some((self.tabs[self.active_tab].url.clone(), false));
-                    }
-                    if ui.button("Home").clicked() {
-                        nav_target = Some(("hydrogen://start".to_string(), true));
-                    }
-
-                    let avail = (ui.available_width() - 335.0).max(150.0);
-                    let edit = ui.add_sized(
-                        [avail, 28.0],
-                        egui::TextEdit::singleline(&mut self.omnibox)
-                            .hint_text("Search or enter any URL..."),
-                    );
-                    if self.focus_omnibox {
-                        edit.request_focus();
-                        self.focus_omnibox = false;
-                    }
-                    if edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
-                        nav_target = Some((self.omnibox.clone(), true));
-                    }
-
-                    let active_url = self.tabs[self.active_tab].url.clone();
-                    let active_title = self.tabs[self.active_tab].title.clone();
-                    let starred = self.data.is_bookmarked(&active_url);
-                    let star_label = if starred { "★" } else { "☆" };
-                    if ui
-                        .button(RichText::new(star_label).color(if starred {
-                            Color32::from_rgb(250, 204, 21)
-                        } else {
-                            Color32::from_rgb(148, 163, 184)
-                        }))
-                        .on_hover_text("Bookmark this page")
-                        .clicked()
-                    {
-                        self.data.toggle_bookmark(&active_url, &active_title);
-                    }
-
-                    if ui.button("History").clicked() {
-                        nav_target = Some(("hydrogen://history".to_string(), true));
-                    }
-                    if ui.button("Bookmarks").clicked() {
-                        nav_target = Some(("hydrogen://bookmarks".to_string(), true));
-                    }
-                    if ui.button("Passwords").clicked() {
-                        nav_target = Some(("hydrogen://passwords".to_string(), true));
-                    }
-
-                    let tab = &self.tabs[self.active_tab];
-                    let status = if tab.loading {
-                        "Loading...".to_string()
-                    } else {
-                        format!("{}ms", tab.elapsed_ms)
-                    };
-                    ui.label(
-                        RichText::new(status)
-                            .size(11.5)
-                            .color(Color32::from_rgb(56, 189, 248)),
-                    );
-                });
-            });
+        self.render_chrome(ctx, &mut nav_target, &mut switch_to, &mut close_idx, &mut open_new_tab);
 
         if open_new_tab {
             self.new_tab("hydrogen://start");
@@ -375,156 +257,6 @@ impl eframe::App for HydrogenApp {
 }
 
 impl HydrogenApp {
-    fn render_home_page(&mut self, ui: &mut egui::Ui, nav_target: &mut Option<(String, bool)>) {
-        egui::ScrollArea::vertical()
-            .auto_shrink([false, false])
-            .show(ui, |ui| {
-                ui.vertical_centered(|ui| {
-                    ui.add_space(44.0);
-                    ui.label(
-                        RichText::new("Hydrogen")
-                            .size(20.0)
-                            .color(Color32::from_rgb(203, 213, 225)),
-                    );
-                    ui.add_space(12.0);
-
-                    let search_w = ui.available_width().min(620.0);
-                    let search_edit = ui.add_sized(
-                        [search_w, 40.0],
-                        egui::TextEdit::singleline(&mut self.home_search)
-                            .hint_text("  Search the web or type any URL..."),
-                    );
-                    if search_edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
-                        let q = self.home_search.trim().to_string();
-                        if !q.is_empty() {
-                            *nav_target = Some((q, true));
-                            self.home_search.clear();
-                        }
-                    }
-
-                    ui.add_space(32.0);
-                });
-
-                // Sleek Quick Launch Grid
-                ui.label(
-                    RichText::new("Quick Launch")
-                        .size(15.0)
-                        .strong()
-                        .color(Color32::from_rgb(203, 213, 225)),
-                );
-                ui.add_space(10.0);
-
-                let tiles = [
-                    ("Hacker News", "news.ycombinator.com", "https://news.ycombinator.com"),
-                    ("Wikipedia", "en.wikipedia.org", "https://en.wikipedia.org"),
-                    ("GitHub", "github.com", "https://github.com"),
-                    ("Rust Docs", "doc.rust-lang.org", "https://doc.rust-lang.org/std/"),
-                    ("DuckDuckGo", "lite.duckduckgo.com", "https://lite.duckduckgo.com/lite/"),
-                    ("Lobsters", "lobste.rs", "https://lobste.rs"),
-                ];
-
-                egui::Grid::new("home_tiles")
-                    .spacing([12.0, 12.0])
-                    .show(ui, |ui| {
-                        for (i, (name, domain, url)) in tiles.iter().enumerate() {
-                            let card = egui::Frame::new()
-                                .fill(Color32::from_rgb(16, 21, 31))
-                                .stroke(Stroke::new(1.0, Color32::from_rgb(30, 39, 56)))
-                                .corner_radius(10.0)
-                                .inner_margin(14.0);
-                            let resp = card.show(ui, |ui| {
-                                ui.set_width(210.0);
-                                ui.label(
-                                    RichText::new(*name)
-                                        .size(15.0)
-                                        .strong()
-                                        .color(Color32::from_rgb(241, 245, 249)),
-                                );
-                                ui.label(
-                                    RichText::new(*domain)
-                                        .size(12.0)
-                                        .color(Color32::from_rgb(56, 189, 248)),
-                                );
-                            });
-                            if resp.response.interact(egui::Sense::click()).clicked() {
-                                *nav_target = Some(((*url).to_string(), true));
-                            }
-                            if i % 3 == 2 {
-                                ui.end_row();
-                            }
-                        }
-                    });
-
-                ui.add_space(26.0);
-
-                // Two-column Bookmarks & Recent History summary
-                ui.columns(2, |cols| {
-                    cols[0].label(
-                        RichText::new("Bookmarks")
-                            .size(15.0)
-                            .strong()
-                            .color(Color32::from_rgb(203, 213, 225)),
-                    );
-                    cols[0].add_space(8.0);
-                    if self.data.bookmarks.is_empty() {
-                        cols[0].label(
-                            RichText::new("Click ★ in the toolbar to save sites here.")
-                                .size(13.0)
-                                .color(Color32::from_rgb(100, 116, 139)),
-                        );
-                    } else {
-                        for bm in self.data.bookmarks.iter().take(6) {
-                            if cols[0]
-                                .link(
-                                    RichText::new(truncate(&bm.title, 38))
-                                        .color(Color32::from_rgb(56, 189, 248)),
-                                )
-                                .on_hover_text(&bm.url)
-                                .clicked()
-                            {
-                                *nav_target = Some((bm.url.clone(), true));
-                            }
-                        }
-                    }
-
-                    cols[1].label(
-                        RichText::new("Recent History")
-                            .size(15.0)
-                            .strong()
-                            .color(Color32::from_rgb(203, 213, 225)),
-                    );
-                    cols[1].add_space(8.0);
-                    if self.data.history.is_empty() {
-                        cols[1].label(
-                            RichText::new("Visited pages will appear here automatically.")
-                                .size(13.0)
-                                .color(Color32::from_rgb(100, 116, 139)),
-                        );
-                    } else {
-                        for item in self.data.history.iter().take(6) {
-                            cols[1].horizontal(|ui| {
-                                if ui
-                                    .link(
-                                        RichText::new(truncate(&item.title, 30))
-                                            .color(Color32::from_rgb(56, 189, 248)),
-                                    )
-                                    .on_hover_text(&item.url)
-                                    .clicked()
-                                {
-                                    *nav_target = Some((item.url.clone(), true));
-                                }
-                                ui.label(
-                                    RichText::new(storage::format_relative_time(item.visited_unix))
-                                        .size(11.5)
-                                        .color(Color32::from_rgb(100, 116, 139)),
-                                );
-                            });
-                        }
-                    }
-                });
-            });
-    }
-
     fn render_history_page(&mut self, ui: &mut egui::Ui, nav_target: &mut Option<(String, bool)>) {
         ui.horizontal(|ui| {
             ui.label(RichText::new("Browsing History").size(24.0).strong().color(Color32::WHITE));
@@ -964,7 +696,8 @@ fn main() -> eframe::Result<()> {
         vsync: true,
         viewport: egui::ViewportBuilder::default()
             .with_title("Hydrogen")
-            .with_inner_size([1280.0, 820.0]),
+            .with_inner_size([1280.0, 820.0])
+            .with_min_inner_size([720.0, 480.0]),
         ..Default::default()
     };
 
@@ -972,7 +705,7 @@ fn main() -> eframe::Result<()> {
         "Hydrogen",
         options,
         Box::new(move |cc| {
-            cc.egui_ctx.set_visuals(egui::Visuals::dark());
+            skin::apply_theme(&cc.egui_ctx);
             Ok(Box::new(HydrogenApp::new(initial_url)))
         }),
     )
