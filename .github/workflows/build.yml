@@ -2,9 +2,8 @@ name: build-windows
 on:
   push:
     branches: [main]
-    paths-ignore:
-      - 'win/**'
-      - '.github/workflows/build-webview.yml'
+  pull_request:
+    branches: [main]
   workflow_dispatch:
 jobs:
   build:
