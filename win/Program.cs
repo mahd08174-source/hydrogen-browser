@@ -14,7 +14,10 @@ static class Program
     static void Main(string[] args)
     {
         ApplicationConfiguration.Initialize();
-        Application.Run(new MainForm(args.FirstOrDefault()));
+        var form = new MainForm(args.FirstOrDefault());
+        Application.Run(form);
+        if (form.RestartRequested)
+            Process.Start(new ProcessStartInfo(Environment.ProcessPath!) { UseShellExecute = true });
     }
 }
 
@@ -40,6 +43,7 @@ sealed class Store
 {
     public List<Entry> Bookmarks { get; set; } = new();
     public List<Entry> History { get; set; } = new();
+    public string ProxyServer { get; set; } = "";
 
     public static string Dir => System.IO.Path.Combine(
         Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "HydrogenBrowser");
@@ -324,6 +328,304 @@ static class Pages
     public static string Bookmarks(Store s) => List("Bookmarks", s.Bookmarks, false);
 }
 
+sealed class Omnibox : Panel
+{
+    public Omnibox()
+    {
+        SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint |
+                 ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw, true);
+        BackColor = Theme.Field;
+    }
+
+    protected override void OnPaint(PaintEventArgs e)
+    {
+        var g = e.Graphics;
+        g.Clear(Theme.Bar);
+        if (Width < 4 || Height < 4) return;
+        g.SmoothingMode = SmoothingMode.AntiAlias;
+        float d = Height - 1;
+        var r = new RectangleF(0, 0, Width - 1, d);
+        using var path = new GraphicsPath();
+        path.AddArc(r.Left, r.Top, d, d, 90, 180);
+        path.AddArc(r.Right - d, r.Top, d, d, 270, 180);
+        path.CloseFigure();
+        using var br = new SolidBrush(Theme.Field);
+        g.FillPath(br, path);
+    }
+}
+
+static class ProxyUtil
+{
+    static readonly System.Text.RegularExpressions.Regex Rx = new(
+        @"^(?:(?<scheme>https?|socks4|socks5)://)?(?<host>[A-Za-z0-9.\-]+|\[[0-9A-Fa-f:]+\]):(?<port>\d{1,5})$",
+        System.Text.RegularExpressions.RegexOptions.CultureInvariant);
+
+    // Returns "scheme://host:port" or null when the text is not a plain proxy address.
+    // Strict on purpose: the result goes into a Chromium command-line flag.
+    public static string? Normalize(string? input)
+    {
+        var m = Rx.Match((input ?? "").Trim());
+        if (!m.Success) return null;
+        if (!int.TryParse(m.Groups["port"].Value, out int port) || port < 1 || port > 65535) return null;
+        var scheme = m.Groups["scheme"].Success ? m.Groups["scheme"].Value.ToLowerInvariant() : "http";
+        return scheme + "://" + m.Groups["host"].Value + ":" + port;
+    }
+}
+
+static class Warp
+{
+    public static string? FindExe()
+    {
+        foreach (var root in new[]
+        {
+            Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles),
+            Environment.GetFolderPath(Environment.SpecialFolder.ProgramFilesX86),
+        })
+        {
+            if (string.IsNullOrEmpty(root)) continue;
+            var p = System.IO.Path.Combine(root, "Cloudflare", "Cloudflare WARP", "warp-cli.exe");
+            if (File.Exists(p)) return p;
+        }
+        return null;
+    }
+
+    public static bool IsConnected(string text) =>
+        System.Text.RegularExpressions.Regex.IsMatch(text, @"\bConnected\b");
+
+    public static async Task<(int Code, string Output)> RunAsync(string exe, string args)
+    {
+        try
+        {
+            var psi = new ProcessStartInfo(exe, args)
+            {
+                RedirectStandardOutput = true,
+                RedirectStandardError = true,
+                UseShellExecute = false,
+                CreateNoWindow = true,
+            };
+            using var p = Process.Start(psi);
+            if (p == null) return (-1, "Could not start warp-cli.");
+            var outTask = p.StandardOutput.ReadToEndAsync();
+            var errTask = p.StandardError.ReadToEndAsync();
+            using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(25));
+            try { await p.WaitForExitAsync(cts.Token); }
+            catch (OperationCanceledException)
+            {
+                try { p.Kill(true); } catch { }
+                return (-1, "warp-cli timed out.");
+            }
+            var text = ((await outTask) + (await errTask)).Trim();
+            return (p.ExitCode, text);
+        }
+        catch (Exception ex)
+        {
+            return (-1, ex.Message);
+        }
+    }
+}
+
+sealed class SettingsForm : Form
+{
+    readonly Store store;
+    readonly Label warpStatus;
+    readonly Button warpToggle;
+    readonly CheckBox proxyOn;
+    readonly TextBox proxyBox;
+    string? warpExe;
+    bool warpConnected;
+    bool busy;
+
+    public bool ProxyChanged { get; private set; }
+
+    public SettingsForm(Store store)
+    {
+        this.store = store;
+        AutoScaleDimensions = new SizeF(96F, 96F);
+        AutoScaleMode = AutoScaleMode.Dpi;
+        Text = "Hydrogen settings";
+        FormBorderStyle = FormBorderStyle.FixedDialog;
+        MaximizeBox = false;
+        MinimizeBox = false;
+        ShowInTaskbar = false;
+        StartPosition = FormStartPosition.CenterParent;
+        BackColor = Theme.Bar;
+        ForeColor = Theme.Text;
+        Font = new Font("Segoe UI", 10f);
+        ClientSize = new Size(520, 440);
+
+        Controls.Add(Heading("Free VPN", 20, 14, 15f));
+        Controls.Add(Heading("Cloudflare WARP (VPN for your whole PC)", 20, 54, 11f));
+        Controls.Add(Note("WARP is Cloudflare's free VPN. Hydrogen can switch it on and off here, " +
+                          "but the WARP app has to be installed on this PC first.", 20, 84, 480, 46));
+
+        warpStatus = Note("Checking WARP...", 20, 140, 290, 26);
+        Controls.Add(warpStatus);
+        warpToggle = Flat("Connect", 330, 136, 170, 34, OnWarpToggle);
+        warpToggle.Enabled = false;
+
+        var get = new LinkLabel
+        {
+            Text = "Get Cloudflare WARP (free)",
+            Location = new Point(20, 180),
+            AutoSize = true,
+            LinkColor = Color.FromArgb(138, 180, 248),
+            ActiveLinkColor = Color.White,
+            VisitedLinkColor = Color.FromArgb(138, 180, 248),
+            BackColor = Theme.Bar,
+        };
+        get.LinkClicked += (_, _) =>
+        {
+            try { Process.Start(new ProcessStartInfo("https://one.one.one.one/") { UseShellExecute = true }); }
+            catch { }
+        };
+        Controls.Add(get);
+
+        Controls.Add(new Panel
+        {
+            BackColor = Color.FromArgb(80, 82, 88),
+            Location = new Point(20, 224),
+            Size = new Size(480, 1),
+        });
+
+        Controls.Add(Heading("Proxy (this browser only)", 20, 240, 11f));
+        proxyOn = new CheckBox
+        {
+            Text = "Send Hydrogen traffic through a proxy",
+            Location = new Point(20, 272),
+            Size = new Size(480, 28),
+            Checked = !string.IsNullOrEmpty(store.ProxyServer),
+            ForeColor = Theme.Text,
+            BackColor = Theme.Bar,
+        };
+        Controls.Add(proxyOn);
+        proxyBox = new TextBox
+        {
+            Location = new Point(20, 304),
+            Size = new Size(480, 28),
+            Text = store.ProxyServer,
+            PlaceholderText = "socks5://127.0.0.1:9150",
+            BackColor = Theme.Field,
+            ForeColor = Theme.Text,
+            BorderStyle = BorderStyle.FixedSingle,
+            Enabled = proxyOn.Checked,
+        };
+        Controls.Add(proxyBox);
+        proxyOn.CheckedChanged += (_, _) => proxyBox.Enabled = proxyOn.Checked;
+
+        Controls.Add(Note("Tor Browser listens on socks5://127.0.0.1:9150 while it is running. Any HTTP or " +
+                          "SOCKS5 proxy works. Changing this needs a restart. Free public proxies can read " +
+                          "what you send, so don't log in to anything through one.", 20, 340, 480, 66));
+
+        var save = Flat("Save", 310, 396, 90, 34, (_, _) => SaveProxy());
+        var close = Flat("Close", 410, 396, 90, 34, (_, _) => { });
+        close.DialogResult = DialogResult.Cancel;
+        AcceptButton = save;
+        CancelButton = close;
+    }
+
+    Label Heading(string text, int x, int y, float size) => new()
+    {
+        Text = text,
+        Location = new Point(x, y),
+        AutoSize = true,
+        Font = new Font("Segoe UI Semibold", size),
+        ForeColor = Theme.Text,
+        BackColor = Theme.Bar,
+    };
+
+    static Label Note(string text, int x, int y, int w, int h) => new()
+    {
+        Text = text,
+        Location = new Point(x, y),
+        Size = new Size(w, h),
+        ForeColor = Theme.Muted,
+        BackColor = Theme.Bar,
+    };
+
+    Button Flat(string text, int x, int y, int w, int h, EventHandler click)
+    {
+        var b = new Button
+        {
+            Text = text,
+            Location = new Point(x, y),
+            Size = new Size(w, h),
+            FlatStyle = FlatStyle.Flat,
+            BackColor = Theme.Hover,
+            ForeColor = Theme.Text,
+            UseVisualStyleBackColor = false,
+        };
+        b.FlatAppearance.BorderSize = 0;
+        b.Click += click;
+        Controls.Add(b);
+        return b;
+    }
+
+    protected override async void OnShown(EventArgs e)
+    {
+        base.OnShown(e);
+        await RefreshWarpAsync();
+    }
+
+    async Task RefreshWarpAsync()
+    {
+        warpExe = Warp.FindExe();
+        if (warpExe == null)
+        {
+            warpStatus.Text = "WARP is not installed on this PC.";
+            warpToggle.Enabled = false;
+            return;
+        }
+        warpToggle.Enabled = false;
+        warpStatus.Text = "Checking WARP...";
+        var (code, text) = await Warp.RunAsync(warpExe, "status");
+        if (IsDisposed) return;
+        warpConnected = code == 0 && Warp.IsConnected(text);
+        warpStatus.Text = code != 0 ? "Could not read the WARP status."
+                        : warpConnected ? "WARP is connected." : "WARP is off.";
+        warpToggle.Text = warpConnected ? "Disconnect" : "Connect";
+        warpToggle.Enabled = true;
+    }
+
+    async void OnWarpToggle(object? sender, EventArgs e)
+    {
+        if (warpExe == null || busy) return;
+        busy = true;
+        warpToggle.Enabled = false;
+        bool connecting = !warpConnected;
+        warpStatus.Text = connecting ? "Connecting..." : "Disconnecting...";
+        var (code, text) = await Warp.RunAsync(warpExe, connecting ? "connect" : "disconnect");
+        if (IsDisposed) return;
+        if (code != 0)
+            MessageBox.Show(this, text.Length > 0 ? text : "warp-cli reported an error.", "Hydrogen");
+        await Task.Delay(1500);
+        busy = false;
+        if (IsDisposed) return;
+        await RefreshWarpAsync();
+    }
+
+    void SaveProxy()
+    {
+        string value = "";
+        if (proxyOn.Checked)
+        {
+            var norm = ProxyUtil.Normalize(proxyBox.Text);
+            if (norm == null)
+            {
+                MessageBox.Show(this, "Enter the proxy like socks5://127.0.0.1:9150 or http://host:8080.", "Hydrogen");
+                return;
+            }
+            value = norm;
+        }
+        if (value != store.ProxyServer)
+        {
+            store.ProxyServer = value;
+            store.Save();
+            ProxyChanged = true;
+        }
+        DialogResult = DialogResult.OK;
+    }
+}
+
 sealed class MainForm : Form
 {
     readonly Store store = Store.Load();
@@ -333,7 +635,7 @@ sealed class MainForm : Form
     readonly TabStrip strip = new();
     readonly Panel content = new() { Dock = DockStyle.Fill, BackColor = Theme.Strip };
     readonly Panel bar = new() { Dock = DockStyle.Top, BackColor = Theme.Bar };
-    readonly Panel omni = new() { BackColor = Theme.Field };
+    readonly Omnibox omni = new();
     readonly TextBox addr = new()
     {
         BorderStyle = BorderStyle.None,
@@ -346,6 +648,9 @@ sealed class MainForm : Form
     readonly Button back, fwd, reload, home, star, menuBtn;
     bool full;
     FormWindowState prevState;
+    bool swallowMenuClick;
+    long menuClosedAt;
+    public bool RestartRequested { get; private set; }
 
     BrowserTab? Active => strip.Active;
 
@@ -371,9 +676,17 @@ sealed class MainForm : Form
         star = Glyph("", "Bookmark this tab (Ctrl+D)", (_, _) => ToggleBookmark());
         star.BackColor = Theme.Field;
         star.FlatAppearance.MouseOverBackColor = Theme.Hover;
-        menuBtn = Glyph("", "Menu", (_, _) => menu!.Show(menuBtn, new Point(menuBtn.Width - menu.Width, menuBtn.Height)));
+        menuBtn = Glyph("", "Menu", (_, _) => ToggleMenu());
 
         menu = BuildMenu();
+        menu.Closed += (_, e) =>
+        {
+            if (e.CloseReason == ToolStripDropDownCloseReason.AppClicked &&
+                menuBtn.RectangleToScreen(menuBtn.ClientRectangle).Contains(Cursor.Position))
+                menuClosedAt = Environment.TickCount64;
+        };
+        menuBtn.MouseDown += (_, e) =>
+            swallowMenuClick = e.Button == MouseButtons.Left && Environment.TickCount64 - menuClosedAt < 200;
 
         omni.Controls.Add(addr);
         omni.Controls.Add(star);
@@ -413,19 +726,8 @@ sealed class MainForm : Form
         strip.Height = Dpi(44);
         bar.Height = Dpi(46);
         foreach (var b in new[] { back, fwd, reload, home, menuBtn }) b.Size = new Size(Dpi(36), Dpi(36));
-        star.Size = new Size(Dpi(32), Dpi(32));
+        star.Size = new Size(Dpi(28), Dpi(28));
         LayoutBar();
-    }
-
-    static GraphicsPath Round(Rectangle r, int d)
-    {
-        var p = new GraphicsPath();
-        p.AddArc(r.Left, r.Top, d, d, 180, 90);
-        p.AddArc(r.Right - d, r.Top, d, d, 270, 90);
-        p.AddArc(r.Right - d, r.Bottom - d, d, d, 0, 90);
-        p.AddArc(r.Left, r.Bottom - d, d, d, 90, 90);
-        p.CloseFigure();
-        return p;
     }
 
     void LayoutBar()
@@ -436,11 +738,13 @@ sealed class MainForm : Form
         int right = bar.ClientSize.Width - Dpi(52);
         int h = Dpi(34);
         omni.SetBounds(x + Dpi(6), Dpi(6), Math.Max(Dpi(120), right - x - Dpi(6)), h);
-        star.Location = new Point(omni.Width - star.Width - Dpi(2), (omni.Height - star.Height) / 2);
-        addr.Width = Math.Max(40, omni.Width - star.Width - Dpi(30));
+        star.Location = new Point(omni.Width - star.Width - Dpi(6), (omni.Height - star.Height) / 2);
+        addr.Width = Math.Max(40, star.Left - Dpi(16) - Dpi(6));
         addr.Location = new Point(Dpi(16), (omni.Height - addr.Height) / 2);
-        using var path = Round(new Rectangle(0, 0, omni.Width, omni.Height), omni.Height);
-        omni.Region = new Region(path);
+        using var circle = new GraphicsPath();
+        circle.AddEllipse(0, 0, star.Width, star.Height);
+        star.Region?.Dispose();
+        star.Region = new Region(circle);
     }
 
     Button Glyph(string glyph, string tip, EventHandler click)
@@ -500,16 +804,39 @@ sealed class MainForm : Form
             var c = Active?.View.CoreWebView2;
             if (c != null) await c.Profile.ClearBrowsingDataAsync();
         });
+        Item("Settings...", "", OpenSettings);
         m.Items.Add(new ToolStripSeparator());
         Item("Exit", "", Close);
         return m;
+    }
+
+    void ToggleMenu()
+    {
+        if (swallowMenuClick) { swallowMenuClick = false; return; }
+        menu.Show(menuBtn, new Point(menuBtn.Width - menu.PreferredSize.Width, menuBtn.Height));
+    }
+
+    void OpenSettings()
+    {
+        using var f = new SettingsForm(store);
+        f.ShowDialog(this);
+        if (f.ProxyChanged &&
+            MessageBox.Show("Restart Hydrogen now to use the new proxy setting?", "Hydrogen",
+                MessageBoxButtons.YesNo, MessageBoxIcon.Question) == DialogResult.Yes)
+        {
+            RestartRequested = true;
+            Close();
+        }
     }
 
     async Task StartAsync()
     {
         try
         {
-            env = await CoreWebView2Environment.CreateAsync(null, System.IO.Path.Combine(Store.Dir, "WebView2"));
+            var opts = new CoreWebView2EnvironmentOptions();
+            var proxy = ProxyUtil.Normalize(store.ProxyServer);
+            if (proxy != null) opts.AdditionalBrowserArguments = "--proxy-server=" + proxy;
+            env = await CoreWebView2Environment.CreateAsync(null, System.IO.Path.Combine(Store.Dir, "WebView2"), opts);
         }
         catch (WebView2RuntimeNotFoundException)
         {
@@ -626,6 +953,7 @@ sealed class MainForm : Form
         s.IsZoomControlEnabled = true;
         s.IsSwipeNavigationEnabled = true;
         HookKeys(t.View);
+        t.View.GotFocus += (_, _) => { if (menu.Visible) menu.Close(); };
 
         core.DocumentTitleChanged += (_, _) =>
         {
